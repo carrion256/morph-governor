@@ -1,0 +1,6 @@
+{
+  "name": "morph-governor",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "bun run governor.ts", "test": "bun test" }
+}

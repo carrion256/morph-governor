@@ -1,0 +1,23 @@
+[Unit]
+Description=morph-governor: shared per-key rate-limit governor for api.morphllm.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/morph-governor
+EnvironmentFile=%h/.config/morph-governor/env
+Environment=MORPH_GOVERNOR_PORT=8322
+Environment=MORPH_GOVERNOR_DEFAULT_MAX_TOKENS=16384
+# On non-NixOS hosts: ExecStart=/usr/bin/env bun run %h/projects/morph-governor/governor.ts
+ExecStart=/run/current-system/sw/bin/bun run %h/projects/morph-governor/governor.ts
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+StateDirectory=morph-governor
+
+[Install]
+WantedBy=default.target
