@@ -72,6 +72,11 @@ systemctl --user start morph-governor   # installed unit
 curl -sS 127.0.0.1:8322/__governor/status | jq .dsv4
 ```
 
+The unit reads `%h/.config/morph-governor/env` (mode 0600) for `MORPH_API_KEY`;
+clients that send their own `authorization` header do not need it. Install with
+`install -m644 systemd/morph-governor.service ~/.config/systemd/user/`, then
+`systemctl --user daemon-reload && systemctl --user enable --now morph-governor`.
+
 ## Adopt
 
 In the client's Morph provider block, change the URL only:
