@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/projects/morph-governor
 EnvironmentFile=%h/.config/morph-governor/env
+Environment=MORPH_GOVERNOR_HOST=0.0.0.0
 Environment=MORPH_GOVERNOR_PORT=8322
 Environment=MORPH_GOVERNOR_DEFAULT_MAX_TOKENS=16384
 # On non-NixOS hosts: ExecStart=/usr/bin/env bun run %h/projects/morph-governor/governor.ts
