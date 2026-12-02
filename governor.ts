@@ -16,7 +16,8 @@
  *    1,048,576-token context against the minute (only ~95 such requests fit);
  *  - server-reported remaining (x-morph-ultra-*) is authoritative over local
  *    arithmetic whenever no other request is in flight;
- *  - an upstream 429 sets a family hold and is retried internally;
+ *  - an upstream 429 sets a family hold (quota) or backs off per-request (overload)
+ *    and is retried internally;
  *  - response bytes are passed through unmodified, SSE included.
  */
 
@@ -27,23 +28,32 @@ import { dirname } from "node:path";
 
 const env = Bun.env;
 
-const HOST = env.MORPH_GOVERNOR_HOST ?? "127.0.0.1";
-const PORT = Number(env.MORPH_GOVERNOR_PORT ?? 8322);
-const UPSTREAM = (env.MORPH_UPSTREAM ?? "https://api.morphllm.com").replace(/\/$/, "");
-const DEFAULT_MAX_TOKENS = Number(env.MORPH_GOVERNOR_DEFAULT_MAX_TOKENS ?? 16384);
-const MAX_WAIT_MS = Number(env.MORPH_GOVERNOR_MAX_WAIT_MS ?? 600_000);
-const MAX_RETRIES = Number(env.MORPH_GOVERNOR_RETRIES ?? 4);
-const MAX_HOLD_MS = Number(env.MORPH_GOVERNOR_MAX_HOLD_MS ?? 20_000);
+function envNum(name: string, fallback: number): number {
+	const raw = env[name];
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const n = Number(raw);
+	return Number.isFinite(n) ? n : fallback;
+}
+
+const HOST = env.MORPH_GOVERNOR_HOST || "127.0.0.1";
+const PORT = envNum("MORPH_GOVERNOR_PORT", 8322);
+const UPSTREAM = (env.MORPH_UPSTREAM || "https://api.morphllm.com").replace(/\/$/, "");
+const DEFAULT_MAX_TOKENS = Math.max(1, envNum("MORPH_GOVERNOR_DEFAULT_MAX_TOKENS", 16384));
+const MAX_WAIT_MS = Math.max(0, envNum("MORPH_GOVERNOR_MAX_WAIT_MS", 600_000));
+const MAX_RETRIES = Math.max(1, envNum("MORPH_GOVERNOR_RETRIES", 4));
+const MAX_HOLD_MS = Math.max(250, envNum("MORPH_GOVERNOR_MAX_HOLD_MS", 20_000));
 // A capacity overload ("service_overloaded") is upstream weather, not budget:
 // observed bounded (seconds to minutes) and it is not budget, so it retries briefly and
 // then gives the caller its 429 fast: the client's own fallback chain is the right
 // response to a sustained overload, and a long hold here only delays it.
 const QUOTA_CODES = new Set(["rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "minute_limit_exceeded"]);
-const OVERLOAD_RETRIES = Number(env.MORPH_GOVERNOR_OVERLOAD_RETRIES ?? 3);
-const OVERLOAD_DEADLINE_MS = Number(env.MORPH_GOVERNOR_OVERLOAD_DEADLINE_MS ?? 25_000);
-const LOG_PATH =
-	env.MORPH_GOVERNOR_LOG ??
-	`${env.HOME ?? "."}/.local/state/morph-governor/requests.jsonl`;
+const OVERLOAD_CODES = new Set(["service_overloaded", "overloaded", "server_overloaded"]);
+const OVERLOAD_RETRIES = Math.max(1, envNum("MORPH_GOVERNOR_OVERLOAD_RETRIES", 3));
+const OVERLOAD_DEADLINE_MS = Math.max(0, envNum("MORPH_GOVERNOR_OVERLOAD_DEADLINE_MS", 25_000));
+const DEFAULT_STATE_DIR =
+	env.STATE_DIRECTORY?.split(":")[0] ||
+	(env.XDG_STATE_HOME ? `${env.XDG_STATE_HOME}/morph-governor` : `${env.HOME ?? "."}/.local/state/morph-governor`);
+const LOG_PATH = env.MORPH_GOVERNOR_LOG || `${DEFAULT_STATE_DIR}/requests.jsonl`;
 // Injected stream_options.include_usage changes the response shape; off unless asked.
 const INCLUDE_USAGE = (env.MORPH_GOVERNOR_INCLUDE_USAGE ?? "0") === "1";
 
@@ -66,17 +76,25 @@ const DEFAULT_LIMITS: Record<Family, Limits> = {
 
 const LIMITS: Record<Family, Limits> = (() => {
 	if (!env.MORPH_GOVERNOR_LIMITS_JSON) return DEFAULT_LIMITS;
-	const over = JSON.parse(env.MORPH_GOVERNOR_LIMITS_JSON) as Partial<Record<Family, Partial<Limits>>>;
+	const over = JSON.parse(env.MORPH_GOVERNOR_LIMITS_JSON) as Record<string, Partial<Limits>>;
 	const merged = structuredClone(DEFAULT_LIMITS);
-	for (const fam of Object.keys(over) as Family[]) Object.assign(merged[fam], over[fam]);
+	for (const fam of Object.keys(over)) {
+		if (!(fam in merged)) throw new Error(`unknown family in MORPH_GOVERNOR_LIMITS_JSON: ${fam}`);
+		const target = merged[fam as Family];
+		Object.assign(target, over[fam]);
+		target.refillMs = Math.max(1, target.refillMs);
+	}
 	return merged;
 })();
 
-const WINDOW_MS = Number(env.MORPH_GOVERNOR_WINDOW_MS ?? 60_000);
+const WINDOW_MS = Math.max(1, envNum("MORPH_GOVERNOR_WINDOW_MS", 60_000));
 
-function familyOf(model: string): Family {
+function familyOf(model: string): Family | null {
+	const m = model.toLowerCase();
 	// morph-kimik3 is an alias of morph-kimik31; all Kimi rows share one budget.
-	return model.toLowerCase().includes("kimi") ? "kimi" : "dsv4";
+	if (m.includes("kimi")) return "kimi";
+	if (m.includes("dsv4") || m.includes("deepseek")) return "dsv4";
+	return null;
 }
 
 // ---------------------------------------------------------------- ledger
@@ -95,6 +113,17 @@ interface Reservation {
 	fromBurst: boolean;
 }
 
+interface ServerSnapshot {
+	window: number;
+	atMs: number;
+	inRemaining?: number;
+	outRemaining?: number;
+	burstInRemaining?: number;
+	burstOutRemaining?: number;
+	burstInState?: string;
+	burstOutState?: string;
+}
+
 interface FamilyState {
 	window: number;
 	inUsed: number;
@@ -103,62 +132,131 @@ interface FamilyState {
 	burstIn: number;
 	burstOut: number;
 	burstLastMs: number;
-	burstActive: boolean;
+	burstInActive: boolean;
+	burstOutActive: boolean;
 	holdUntil: number;
-	serverSeen: { inRemaining?: number; outRemaining?: number; burstState?: string } | null;
+	serverSeen: { inRemaining?: number; outRemaining?: number; burstState?: string; burstOutState?: string } | null;
 }
 
-function currentWindow(): number {
-	return Math.floor(Date.now() / WINDOW_MS);
+function currentWindow(now = Date.now()): number {
+	return Math.floor(now / WINDOW_MS);
 }
 
-function msToNextWindow(): number {
-	return (currentWindow() + 1) * WINDOW_MS - Date.now();
+function msToNextWindow(now = Date.now()): number {
+	return WINDOW_MS - (now % WINDOW_MS);
 }
 
+const initNow = Date.now();
 const state: Record<Family, FamilyState> = {
-	kimi: { window: currentWindow(), inUsed: 0, outUsed: 0, pending: 0, burstIn: LIMITS.kimi.burstIn, burstOut: LIMITS.kimi.burstOut, burstLastMs: Date.now(), burstActive: false, holdUntil: 0, serverSeen: null },
-	dsv4: { window: currentWindow(), inUsed: 0, outUsed: 0, pending: 0, burstIn: LIMITS.dsv4.burstIn, burstOut: LIMITS.dsv4.burstOut, burstLastMs: Date.now(), burstActive: false, holdUntil: 0, serverSeen: null },
+	kimi: {
+		window: currentWindow(initNow),
+		inUsed: 0,
+		outUsed: 0,
+		pending: 0,
+		burstIn: LIMITS.kimi.burstIn,
+		burstOut: LIMITS.kimi.burstOut,
+		burstLastMs: initNow,
+		burstInActive: false,
+		burstOutActive: false,
+		holdUntil: 0,
+		serverSeen: null,
+	},
+	dsv4: {
+		window: currentWindow(initNow),
+		inUsed: 0,
+		outUsed: 0,
+		pending: 0,
+		burstIn: LIMITS.dsv4.burstIn,
+		burstOut: LIMITS.dsv4.burstOut,
+		burstLastMs: initNow,
+		burstInActive: false,
+		burstOutActive: false,
+		holdUntil: 0,
+		serverSeen: null,
+	},
 };
 
-function sleep(ms: number): Promise<void> {
-	return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+const waiters: Record<Family, Set<() => void>> = {
+	kimi: new Set(),
+	dsv4: new Set(),
+};
+
+function notifyWaiters(fam: Family): void {
+	if (waiters[fam].size === 0) return;
+	const list = [...waiters[fam]];
+	waiters[fam].clear();
+	for (const wake of list) wake();
 }
 
+function abortError(signal?: AbortSignal): Error {
+	const reason = signal?.reason;
+	if (reason instanceof Error) return reason;
+	return new DOMException(typeof reason === "string" ? reason : "Aborted", "AbortError");
+}
+
+function sleep(ms: number, signal?: AbortSignal, wakeSet?: Set<() => void>): Promise<void> {
+	const delay = Math.max(0, ms);
+	if (signal?.aborted) return Promise.reject(abortError(signal));
+	return new Promise((resolve, reject) => {
+		const cleanup = () => {
+			clearTimeout(timer);
+			wakeSet?.delete(onWake);
+			signal?.removeEventListener("abort", onAbort);
+		};
+		const onWake = () => {
+			cleanup();
+			resolve();
+		};
+		const onAbort = () => {
+			cleanup();
+			reject(abortError(signal));
+		};
+		const timer = setTimeout(onWake, delay);
+		wakeSet?.add(onWake);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+const EPS = 1e-6;
+
 /** Roll the calendar minute and refill the burst reserve at its linear rate. */
-function roll(fam: Family): FamilyState {
+function roll(fam: Family, now = Date.now()): FamilyState {
 	const st = state[fam];
 	const lim = LIMITS[fam];
-	const win = currentWindow();
+	const win = currentWindow(now);
 	if (st.window !== win) {
 		st.window = win;
 		st.inUsed = 0;
 		st.outUsed = 0;
 	}
-	const now = Date.now();
 	const elapsed = Math.max(0, now - st.burstLastMs);
 	if (elapsed > 0) {
 		st.burstIn = Math.min(lim.burstIn, st.burstIn + (lim.burstIn / lim.refillMs) * elapsed);
 		st.burstOut = Math.min(lim.burstOut, st.burstOut + (lim.burstOut / lim.refillMs) * elapsed);
 		st.burstLastMs = now;
 	}
-	if (st.burstIn >= lim.burstIn - EPS && st.burstOut >= lim.burstOut - EPS) st.burstActive = false;
+	if (st.burstIn >= lim.burstIn - EPS || st.burstIn <= EPS) st.burstInActive = false;
+	if (st.burstOut >= lim.burstOut - EPS || st.burstOut <= EPS) st.burstOutActive = false;
 	return st;
 }
 
-const EPS = 1e-6;
-
 /**
  * A burst may start only while the reserve is full (Morph's rule); once
- * started it keeps drawing until spent, then refills linearly.
+ * started it keeps drawing until spent, then refills linearly without
+ * admitting new burst draws until full again.
  */
 function burstCapacity(st: FamilyState, lim: Limits): { in: number; out: number } {
-	const reserveReady = st.burstActive || (st.burstIn >= lim.burstIn - EPS && st.burstOut >= lim.burstOut - EPS);
-	if (!reserveReady) return { in: 0, out: 0 };
-	return { in: st.burstIn, out: st.burstOut };
+	const inReady = st.burstInActive || (lim.burstIn > 0 && st.burstIn >= lim.burstIn - EPS);
+	const outReady = st.burstOutActive || (lim.burstOut > 0 && st.burstOut >= lim.burstOut - EPS);
+	return {
+		in: inReady ? st.burstIn : 0,
+		out: outReady ? st.burstOut : 0,
+	};
 }
 
 // ---------------------------------------------------------------- token estimate
+
+const BASE64_IMAGE_CHARS = 6400; // ~1600 tokens per inline image instead of counting raw base64 bytes
 
 /**
  * Rough uncached-input estimate, overcharged on purpose for prefixes Morph
@@ -167,10 +265,27 @@ function burstCapacity(st: FamilyState, lim: Limits): { in: number; out: number 
  */
 function estimateInputTokens(body: any): number {
 	let chars = 0;
+	const replacer = function (this: any, key: string, val: unknown): unknown {
+		if (typeof val === "string") {
+			if (val.startsWith("data:") && val.includes(";base64,")) {
+				chars += BASE64_IMAGE_CHARS;
+				return "";
+			}
+			if (key === "data" && this?.type === "base64" && val.length > BASE64_IMAGE_CHARS) {
+				chars += BASE64_IMAGE_CHARS;
+				return "";
+			}
+		}
+		return val;
+	};
 	const push = (v: unknown) => {
-		if (typeof v === "string") chars += v.length;
-		else if (Array.isArray(v)) for (const x of v) push(x);
-		else if (v && typeof v === "object") chars += JSON.stringify(v).length;
+		if (typeof v === "string") {
+			chars += v.startsWith("data:") && v.includes(";base64,") ? BASE64_IMAGE_CHARS : v.length;
+		} else if (Array.isArray(v)) {
+			for (const x of v) push(x);
+		} else if (v && typeof v === "object") {
+			chars += JSON.stringify(v, replacer).length;
+		}
 	};
 	push(body.messages);
 	push(body.input);
@@ -182,14 +297,21 @@ function estimateInputTokens(body: any): number {
 
 // ---------------------------------------------------------------- gate
 
-async function acquire(fam: Family, inTok: number, outRes: number): Promise<Reservation> {
+async function acquire(fam: Family, inTok: number, outRes: number, signal?: AbortSignal): Promise<Reservation> {
 	const lim = LIMITS[fam];
+	if (signal?.aborted) throw abortError(signal);
+	// A request exceeding a full minute plus full burst reserve can never fit.
+	if (inTok > lim.inPerMin + lim.burstIn || outRes > lim.outPerMin + lim.burstOut) {
+		throw Object.assign(new Error("governor wait deadline exceeded"), { status: 429 });
+	}
 	const deadline = Date.now() + MAX_WAIT_MS;
 	for (;;) {
-		const st = roll(fam);
+		if (signal?.aborted) throw abortError(signal);
 		const now = Date.now();
+		const st = roll(fam, now);
 		if (st.holdUntil > now) {
-			await sleep(Math.min(st.holdUntil - now, msToNextWindow() + 25));
+			if (now >= deadline) throw Object.assign(new Error("governor wait deadline exceeded"), { status: 429 });
+			await sleep(Math.min(st.holdUntil - now, msToNextWindow(now) + 25, deadline - now), signal);
 			continue;
 		}
 		// A request may draw on the minute remainder and then the reserve,
@@ -204,10 +326,13 @@ async function acquire(fam: Family, inTok: number, outRes: number): Promise<Rese
 			const burstOutTok = outRes - minuteOut;
 			st.inUsed += minuteIn;
 			st.outUsed += minuteOut;
-			if (burstInTok > 0 || burstOutTok > 0) {
+			if (burstInTok > 0) {
 				st.burstIn = Math.max(0, st.burstIn - burstInTok);
+				st.burstInActive = st.burstIn > EPS;
+			}
+			if (burstOutTok > 0) {
 				st.burstOut = Math.max(0, st.burstOut - burstOutTok);
-				st.burstActive = true;
+				st.burstOutActive = st.burstOut > EPS;
 			}
 			st.pending++;
 			return {
@@ -223,73 +348,221 @@ async function acquire(fam: Family, inTok: number, outRes: number): Promise<Rese
 				fromBurst: burstInTok > 0 || burstOutTok > 0,
 			};
 		}
-		if (now > deadline) throw Object.assign(new Error("governor wait deadline exceeded"), { status: 429 });
-		await sleep(Math.min(msToNextWindow() + 25, Math.max(25, deadline - now)));
+		if (now >= deadline) throw Object.assign(new Error("governor wait deadline exceeded"), { status: 429 });
+		await sleep(Math.min(msToNextWindow(now) + 25, deadline - now), signal, waiters[fam]);
 	}
 }
 
+function chargeAxis(
+	actual: number,
+	limitPerMin: number,
+	burstLimit: number,
+	reservedMinute: number,
+	sameBilledWindow: boolean,
+	used: number,
+	burst: number,
+	burstActive: boolean,
+): { used: number; burst: number; burstActive: boolean } {
+	if (actual <= 0) return { used, burst, burstActive };
+	if (sameBilledWindow) {
+		const rem = Math.max(0, limitPerMin - used);
+		const fromMin = Math.min(actual, rem);
+		used += fromMin;
+		const over = actual - fromMin;
+		if (over > 0) {
+			const canBurst = burstActive || (burstLimit > 0 && burst >= burstLimit - EPS);
+			if (canBurst && burst > 0) {
+				const fromBurst = Math.min(over, burst);
+				burst = Math.max(0, burst - fromBurst);
+				burstActive = burst > EPS && burst < burstLimit - EPS;
+				used += over - fromBurst;
+			} else {
+				used += over;
+			}
+		}
+		return { used, burst, burstActive };
+	}
+	// Billed window already rolled away: only retain burst tokens actually drawn.
+	const burstActual = Math.max(0, actual - reservedMinute);
+	if (burstActual > 0 && burst > 0) {
+		const fromBurst = Math.min(burstActual, burst);
+		burst = Math.max(0, burst - fromBurst);
+		burstActive = burst > EPS && burst < burstLimit - EPS;
+	}
+	return { used, burst, burstActive };
+}
+
 /**
- * Replace the reservation with actual usage. Input actuals are attributed
- * proportionally across the two buckets; unused max_tokens comes back to the
- * bucket that reserved it. Nothing is adjusted in a window that has rolled,
- * because the charge belonged to the previous minute.
+ * Replace the reservation with actual usage. Reverses the original reservation
+ * first, then charges actuals minute-first and burst-second (accounting for
+ * both over- and under-estimates and cross-window retries).
  */
-function settle(res: Reservation, actualIn: number | null, actualOut: number | null): void {
+function settle(
+	res: Reservation,
+	actualIn: number | null,
+	actualOut: number | null,
+	billedWindow = res.window,
+): void {
 	if (res.settled) return;
 	res.settled = true;
-	const st = state[res.family];
+	const st = roll(res.family);
 	const lim = LIMITS[res.family];
 	st.pending = Math.max(0, st.pending - 1);
 
-	const actualInTok = actualIn ?? res.inTok;
-	const inRatio = res.inTok > 0 ? res.minuteIn / res.inTok : 0;
-	const minuteInActual = Math.min(res.minuteIn, Math.ceil(actualInTok * inRatio));
-	const burstInActual = Math.min(res.burstIn, Math.max(0, actualInTok - minuteInActual));
-
-	const actualOutTok = actualOut ?? res.outReserved;
-	const minuteOutActual = Math.min(res.minuteOut, actualOutTok);
-	const burstOutActual = Math.min(res.burstOut, Math.max(0, actualOutTok - minuteOutActual));
-
+	// Step 1: reverse original reservation (keep burst unclamped until Step 2 so
+	// linear refill accrued while this request was in flight is not clipped).
 	if (st.window === res.window) {
-		st.inUsed = Math.max(0, st.inUsed - res.minuteIn + minuteInActual);
-		st.outUsed = Math.max(0, st.outUsed - res.minuteOut + minuteOutActual);
+		st.inUsed = Math.max(0, st.inUsed - res.minuteIn);
+		st.outUsed = Math.max(0, st.outUsed - res.minuteOut);
 	}
-	st.burstIn = Math.min(lim.burstIn, st.burstIn + (res.burstIn - burstInActual));
-	st.burstOut = Math.min(lim.burstOut, st.burstOut + (res.burstOut - burstOutActual));
-	if (st.burstIn >= lim.burstIn - EPS && st.burstOut >= lim.burstOut - EPS) st.burstActive = false;
+	const restoredBurstIn = res.burstIn > 0 ? st.burstIn + res.burstIn : st.burstIn;
+	const restoredBurstInActive =
+		res.burstIn > 0 ? restoredBurstIn > EPS && restoredBurstIn < lim.burstIn - EPS : st.burstInActive;
+	const restoredBurstOut = res.burstOut > 0 ? st.burstOut + res.burstOut : st.burstOut;
+	const restoredBurstOutActive =
+		res.burstOut > 0 ? restoredBurstOut > EPS && restoredBurstOut < lim.burstOut - EPS : st.burstOutActive;
+
+	// Step 2: apply actual usage in the window where upstream billed it.
+	const actualInTok = Math.max(0, actualIn ?? res.inTok);
+	const actualOutTok = Math.max(0, actualOut ?? res.outReserved);
+	const sameBilledWindow = st.window === billedWindow;
+
+	const inRes = chargeAxis(
+		actualInTok,
+		lim.inPerMin,
+		lim.burstIn,
+		res.minuteIn,
+		sameBilledWindow,
+		st.inUsed,
+		restoredBurstIn,
+		restoredBurstInActive,
+	);
+	st.inUsed = inRes.used;
+	st.burstIn = Math.min(lim.burstIn, Math.max(0, inRes.burst));
+	st.burstInActive = st.burstIn > EPS && st.burstIn < lim.burstIn - EPS ? inRes.burstActive : false;
+
+	const outRes = chargeAxis(
+		actualOutTok,
+		lim.outPerMin,
+		lim.burstOut,
+		res.minuteOut,
+		sameBilledWindow,
+		st.outUsed,
+		restoredBurstOut,
+		restoredBurstOutActive,
+	);
+	st.outUsed = outRes.used;
+	st.burstOut = Math.min(lim.burstOut, Math.max(0, outRes.burst));
+	st.burstOutActive = st.burstOut > EPS && st.burstOut < lim.burstOut - EPS ? outRes.burstActive : false;
+
+	notifyWaiters(res.family);
 }
 
 // ---------------------------------------------------------------- header resync
 
 function numHeader(h: Headers, name: string): number | undefined {
 	const raw = h.get(name);
-	if (raw === null) return undefined;
+	if (raw === null || raw.trim() === "") return undefined;
 	const n = Number(raw);
 	return Number.isFinite(n) ? n : undefined;
 }
 
-function resyncFromHeaders(fam: Family, h: Headers): void {
-	const st = roll(fam);
-	const lim = LIMITS[fam];
+function parseServerHeaders(h: Headers, now = Date.now()): ServerSnapshot | null {
 	const inRemaining = numHeader(h, "x-morph-ultra-uncached-input-remaining");
 	const outRemaining = numHeader(h, "x-morph-ultra-output-remaining");
 	const burstInRemaining = numHeader(h, "x-morph-ultra-uncached-input-burst-remaining");
 	const burstOutRemaining = numHeader(h, "x-morph-ultra-output-burst-remaining");
-	const burstState = h.get("x-morph-ultra-uncached-input-burst") ?? undefined;
-	st.serverSeen = { inRemaining, outRemaining, burstState };
-	if (burstInRemaining !== undefined) st.burstIn = Math.min(lim.burstIn, Math.max(0, burstInRemaining));
-	if (burstOutRemaining !== undefined) st.burstOut = Math.min(lim.burstOut, Math.max(0, burstOutRemaining));
-	// Adopt the server's arithmetic only when nothing else is in flight;
-	// otherwise our own pending reservations would be double-counted away.
-	if (st.pending === 0) {
-		if (inRemaining !== undefined) st.inUsed = Math.max(0, lim.inPerMin - inRemaining);
-		if (outRemaining !== undefined) st.outUsed = Math.max(0, lim.outPerMin - outRemaining);
+	const burstInState = h.get("x-morph-ultra-uncached-input-burst")?.trim() || undefined;
+	const burstOutState = h.get("x-morph-ultra-output-burst")?.trim() || undefined;
+	if (
+		inRemaining === undefined &&
+		outRemaining === undefined &&
+		burstInRemaining === undefined &&
+		burstOutRemaining === undefined &&
+		burstInState === undefined &&
+		burstOutState === undefined
+	) {
+		return null;
 	}
+	return {
+		window: currentWindow(now),
+		atMs: now,
+		inRemaining,
+		outRemaining,
+		burstInRemaining,
+		burstOutRemaining,
+		burstInState,
+		burstOutState,
+	};
+}
+
+function recordServerSeen(fam: Family, snap: ServerSnapshot | null): void {
+	if (!snap) return;
+	state[fam].serverSeen = {
+		inRemaining: snap.inRemaining,
+		outRemaining: snap.outRemaining,
+		burstState: snap.burstInState,
+		...(snap.burstOutState ? { burstOutState: snap.burstOutState } : {}),
+	};
+}
+
+function syncBurstActive(stateName: string | undefined, value: number, limit: number, current: boolean): boolean {
+	if (stateName === "active") return value > EPS && value < limit - EPS;
+	if (stateName === "ready" || stateName === "refilling") return false;
+	if (value <= EPS || value >= limit - EPS) return false;
+	return current;
+}
+
+/**
+ * Reconcile local counters with the server's authoritative x-morph-ultra-*
+ * headers. Must be called AFTER settle() so st.pending reflects only OTHER
+ * in-flight requests; when st.pending === 0, server arithmetic wins.
+ */
+function applyServerSync(
+	fam: Family,
+	snap: ServerSnapshot | null,
+	streamUnusedOut = 0,
+): void {
+	if (!snap) return;
+	const now = Date.now();
+	const st = roll(fam, now);
+	if (st.pending !== 0) return;
+
+	const lim = LIMITS[fam];
+	const serverBurstOutUsed =
+		snap.burstOutRemaining !== undefined ? Math.max(0, lim.burstOut - snap.burstOutRemaining) : 0;
+	const burstRefund = Math.min(streamUnusedOut, serverBurstOutUsed);
+	const minRefund = Math.max(0, streamUnusedOut - burstRefund);
+
+	if (snap.window === st.window) {
+		if (snap.inRemaining !== undefined) st.inUsed = Math.max(0, lim.inPerMin - snap.inRemaining);
+		if (snap.outRemaining !== undefined) st.outUsed = Math.max(0, lim.outPerMin - snap.outRemaining - minRefund);
+	}
+
+	const elapsed = Math.max(0, now - snap.atMs);
+	if (snap.burstInRemaining !== undefined) {
+		const refilled = (lim.burstIn / lim.refillMs) * elapsed;
+		st.burstIn = Math.min(lim.burstIn, Math.max(0, snap.burstInRemaining + refilled));
+		st.burstLastMs = now;
+	}
+	if (snap.burstOutRemaining !== undefined) {
+		const refilled = (lim.burstOut / lim.refillMs) * elapsed;
+		st.burstOut = Math.min(lim.burstOut, Math.max(0, snap.burstOutRemaining + burstRefund + refilled));
+		st.burstLastMs = now;
+	}
+	if (snap.burstInState !== undefined || snap.burstInRemaining !== undefined) {
+		st.burstInActive = syncBurstActive(snap.burstInState, st.burstIn, lim.burstIn, st.burstInActive);
+	}
+	if (snap.burstOutState !== undefined || snap.burstOutRemaining !== undefined) {
+		st.burstOutActive = syncBurstActive(snap.burstOutState, st.burstOut, lim.burstOut, st.burstOutActive);
+	}
+
+	notifyWaiters(fam);
 }
 
 function parseRetryAfter(h: Headers): number | undefined {
 	const raw = h.get("retry-after");
-	if (raw === null) return undefined;
+	if (raw === null || raw.trim() === "") return undefined;
 	const secs = Number(raw);
 	if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
 	const at = Date.parse(raw);
@@ -304,6 +577,7 @@ interface LogRow {
 	family: Family;
 	status: number;
 	waitMs: number;
+	upstreamMs?: number;
 	attempts: number;
 	inEst: number;
 	inActual?: number;
@@ -318,10 +592,15 @@ interface LogRow {
 	holdMs?: number;
 	upCode?: string;
 	upMsg?: string;
+	codes?: string[];
 	note?: string;
 }
 
-mkdirSync(dirname(LOG_PATH), { recursive: true });
+try {
+	mkdirSync(dirname(LOG_PATH), { recursive: true });
+} catch {
+	/* logging must never prevent startup */
+}
 
 const recent: LogRow[] = [];
 
@@ -337,134 +616,268 @@ function log(row: LogRow): void {
 
 // ---------------------------------------------------------------- usage extraction
 
+function finiteNonNeg(v: unknown): number | undefined {
+	return typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : undefined;
+}
+
 function usageFromJson(obj: any): { inTok?: number; outTok?: number } {
-	const u = obj?.usage;
-	if (!u) return {};
-	const inTok = u.prompt_tokens ?? u.input_tokens;
-	const outTok = u.completion_tokens ?? u.output_tokens;
-	return {
-		inTok: typeof inTok === "number" ? inTok : undefined,
-		outTok: typeof outTok === "number" ? outTok : undefined,
-	};
+	const u = obj?.usage ?? obj?.message?.usage ?? obj?.response?.usage;
+	if (!u || typeof u !== "object") return {};
+
+	let inTok: number | undefined;
+	const explicitUncached = finiteNonNeg(u.uncached_input_tokens);
+	if (explicitUncached !== undefined) {
+		inTok = explicitUncached;
+	} else {
+		const prompt = finiteNonNeg(u.prompt_tokens);
+		if (prompt !== undefined) {
+			const cached = finiteNonNeg(u.prompt_tokens_details?.cached_tokens) ?? 0;
+			inTok = Math.max(0, prompt - cached);
+		} else {
+			const input = finiteNonNeg(u.input_tokens);
+			if (input !== undefined) {
+				const cached = finiteNonNeg(u.input_tokens_details?.cached_tokens) ?? 0;
+				const cacheCreate = finiteNonNeg(u.cache_creation_input_tokens) ?? 0;
+				inTok = Math.max(0, input - cached + cacheCreate);
+			}
+		}
+	}
+
+	const outTok = finiteNonNeg(u.completion_tokens ?? u.output_tokens);
+	return { inTok, outTok };
 }
 
 // ---------------------------------------------------------------- upstream call
 
 interface Attempt {
 	response: Response;
-	waitMs: number;
+	upstreamMs: number;
 	attempts: number;
 	holdMs: number;
 	upCode?: string;
 	upMsg?: string;
 	codes?: string[];
+	serverSnap: ServerSnapshot | null;
+	billedWindow: number;
 }
 
-async function callUpstream(fam: Family, url: string, init: RequestInit): Promise<Attempt> {
-	let waitMs = 0;
+function isOverload429(code: string | undefined, errMsg: string, snap: ServerSnapshot | null): boolean {
+	if (OVERLOAD_CODES.has(code ?? "")) return true;
+	if (QUOTA_CODES.has(code ?? "")) return false;
+	if (/minute limit|quota|rate.?limit/i.test(errMsg)) return false;
+	if (snap) {
+		const inExhausted =
+			snap.inRemaining === 0 && (snap.burstInState === "refilling" || snap.burstInRemaining === 0);
+		const outExhausted =
+			snap.outRemaining === 0 && (snap.burstOutState === "refilling" || snap.burstOutRemaining === 0);
+		if (inExhausted || outExhausted) return false;
+	}
+	return true;
+}
+
+async function callUpstream(fam: Family, url: string, init: RequestInit, signal?: AbortSignal): Promise<Attempt> {
+	let upstreamMs = 0;
 	let holdMs = 0;
 	let holdCode: string | undefined;
-	let holdMsg = "";
+	let holdMsg: string | undefined;
 	const codes: string[] = [];
 	let attemptsMade = 0;
 	let last: Response | null = null;
+	let lastSnap: ServerSnapshot | null = null;
+	let billedWindow = currentWindow();
 	const startedAt = Date.now();
+
 	for (let attempt = 1; attempt <= Math.max(MAX_RETRIES, OVERLOAD_RETRIES); attempt++) {
 		const t0 = Date.now();
-		const response = await fetch(url, init);
+		const response = await fetch(url, { ...init, signal });
+		const respNow = Date.now();
 		attemptsMade = attempt;
-		waitMs += Date.now() - t0;
-		resyncFromHeaders(fam, response.headers);
-		if (response.status !== 429) return { response, waitMs, attempts: attempt, holdMs, upCode: holdCode, upMsg: holdMsg };
+		upstreamMs += respNow - t0;
+		billedWindow = currentWindow(respNow);
+		const snap = parseServerHeaders(response.headers, respNow);
+		if (snap) {
+			lastSnap = snap;
+			recordServerSeen(fam, snap);
+		}
+		if (response.status !== 429) {
+			return {
+				response,
+				upstreamMs,
+				attempts: attempt,
+				holdMs,
+				upCode: holdCode,
+				upMsg: holdMsg,
+				codes: codes.length ? codes : undefined,
+				serverSnap: lastSnap,
+				billedWindow,
+			};
+		}
 		last = response;
 		// Two different 429s wear the same status: a spent quota window (which
 		// means the whole family must wait) and a transient capacity overload
 		// ("service_overloaded"), which only this request should back off from.
 		let code: string | undefined;
+		let errMsg = "";
 		let msgText = "";
 		try {
 			msgText = await response.clone().text();
-			code = JSON.parse(msgText)?.error?.code;
+			const parsed = JSON.parse(msgText);
+			if (typeof parsed?.error?.code === "string") code = parsed.error.code;
+			errMsg = typeof parsed?.error?.message === "string" ? parsed.error.message : msgText;
 		} catch {
-			/* non-JSON 429 */
+			errMsg = msgText;
 		}
 		holdCode = code;
 		holdMsg = msgText.slice(0, 200);
 		codes.push(code ?? `http429:${msgText.slice(0, 40)}`);
-		// Only a recognised quota signal is budget; anything else (a capacity
-		// overload, or a 429 with no machine-readable code) is upstream state that
-		// backs off briefly. Budget itself is tracked by the ledger and resynced
-		// from headers, so an unrecognised 429 must not freeze the family.
-		const overload = !QUOTA_CODES.has(code ?? "") && !/minute limit|quota/i.test(msgText);
-		const retryAfter = parseRetryAfter(response.headers) ?? Math.max(1000, msToNextWindow());
-		const hold = Math.min(Math.max(retryAfter, 250), MAX_HOLD_MS);
-		if (!overload) state[fam].holdUntil = Date.now() + hold;
+
+		const overload = isOverload429(code, errMsg, snap);
+		const retryAfter = parseRetryAfter(response.headers) ?? Math.max(1000, msToNextWindow(respNow));
+		let hold = Math.min(Math.max(retryAfter, 250), MAX_HOLD_MS);
+		if (!overload) {
+			const nowAfter = Date.now();
+			state[fam].holdUntil = Math.max(state[fam].holdUntil, nowAfter + hold);
+			hold = Math.min(Math.max(hold, state[fam].holdUntil - nowAfter), MAX_HOLD_MS);
+		}
+
+		const exhausted = overload
+			? attempt >= OVERLOAD_RETRIES || Date.now() - startedAt + hold > OVERLOAD_DEADLINE_MS
+			: attempt >= MAX_RETRIES;
+		if (exhausted) break;
+
 		holdMs += hold;
-		if (overload ? attempt >= OVERLOAD_RETRIES || Date.now() - startedAt > OVERLOAD_DEADLINE_MS : attempt >= MAX_RETRIES) break;
 		await response.body?.cancel();
-		await sleep(hold);
+		await sleep(hold, signal);
 	}
-	return { response: last ?? new Response("upstream 429", { status: 429 }), waitMs, attempts: attemptsMade, holdMs, upCode: holdCode, upMsg: holdMsg, codes };
+	return {
+		response: last ?? new Response("upstream 429", { status: 429 }),
+		upstreamMs,
+		attempts: attemptsMade,
+		holdMs,
+		upCode: holdCode,
+		upMsg: holdMsg,
+		codes: codes.length ? codes : undefined,
+		serverSnap: lastSnap,
+		billedWindow,
+	};
 }
 
 // ---------------------------------------------------------------- streaming passthrough
 
+const MAX_SSE_LINE_CHARS = 16 * 1024 * 1024; // ponytail: 16 MiB cap prevents OOM on un-newlined streams while preserving large SSE frames (e.g. response.completed); switch to streaming JSON parser if larger frames appear
+
 /**
- * Passes SSE bytes through untouched while sniffing `usage` from data frames.
- * onDone fires exactly once, on close or abort, so the ledger settles even if
- * the client disconnects mid-stream.
+ * Passes SSE bytes through untouched with backpressure while sniffing `usage`
+ * from data frames. Cancels the upstream reader on client disconnect and fires
+ * onDone exactly once.
  */
 function passThrough(
 	stream: ReadableStream<Uint8Array>,
 	onUsage: (u: { inTok?: number; outTok?: number }) => void,
 	onDone: () => void,
+	signal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
 	const decoder = new TextDecoder();
+	const reader = stream.getReader();
 	let buf = "";
+	let dropLine = false;
 	let done = false;
+
+	const parseLine = (rawLine: string) => {
+		const line = rawLine.trim();
+		if (!line.startsWith("data:")) return;
+		const payload = line.slice(5).trim();
+		if (payload === "[DONE]" || !payload.startsWith("{")) return;
+		if (!payload.includes("usage")) return;
+		try {
+			const u = usageFromJson(JSON.parse(payload));
+			if (u.inTok !== undefined || u.outTok !== undefined) onUsage(u);
+		} catch {
+			/* partial frame, ignore */
+		}
+	};
+
+	const feed = (text: string, flush = false) => {
+		if (!text && !flush) return;
+		let start = 0;
+		for (;;) {
+			const nl = text.indexOf("\n", start);
+			if (nl < 0) break;
+			if (dropLine) {
+				dropLine = false;
+			} else {
+				const segment = text.slice(start, nl);
+				parseLine(buf ? buf + segment : segment);
+				buf = "";
+			}
+			start = nl + 1;
+		}
+		if (start < text.length && !dropLine) {
+			const tail = text.slice(start);
+			if (buf.length + tail.length > MAX_SSE_LINE_CHARS) {
+				buf = "";
+				dropLine = true;
+			} else {
+				buf += tail;
+			}
+		}
+		if (flush) {
+			if (!dropLine && buf.length > 0) parseLine(buf);
+			buf = "";
+			dropLine = false;
+		}
+	};
+
 	const finish = () => {
 		if (done) return;
 		done = true;
+		signal?.removeEventListener("abort", onAbort);
 		onDone();
 	};
+
+	const onAbort = () => {
+		reader.cancel(signal?.reason).catch(() => {});
+		finish();
+	};
+	if (signal?.aborted) {
+		onAbort();
+	} else {
+		signal?.addEventListener("abort", onAbort, { once: true });
+	}
+
 	return new ReadableStream<Uint8Array>({
-		async start(controller) {
-			const reader = stream.getReader();
+		async pull(controller) {
 			try {
-				for (;;) {
-					const { done: eof, value } = await reader.read();
-					if (eof) break;
-					controller.enqueue(value);
-					buf += decoder.decode(value, { stream: true });
-					let idx: number;
-					while ((idx = buf.indexOf("\n")) >= 0) {
-						const line = buf.slice(0, idx).trim();
-						buf = buf.slice(idx + 1);
-						if (!line.startsWith("data:")) continue;
-						const payload = line.slice(5).trim();
-						if (payload === "[DONE]" || !payload.startsWith("{")) continue;
-						try {
-							const u = usageFromJson(JSON.parse(payload));
-							if (u.inTok !== undefined || u.outTok !== undefined) onUsage(u);
-						} catch {
-							/* partial frame, ignore */
-						}
+				const { done: eof, value } = await reader.read();
+				if (eof) {
+					feed(decoder.decode(), true);
+					try {
+						controller.close();
+					} catch {
+						/* already closed */
 					}
-					if (buf.length > 64_000) buf = buf.slice(-8_000);
+					finish();
+					return;
 				}
-				controller.close();
+				controller.enqueue(value);
+				feed(decoder.decode(value, { stream: true }));
 			} catch (err) {
 				try {
 					controller.error(err);
 				} catch {
 					/* already closed */
 				}
-			} finally {
 				finish();
 			}
 		},
-		cancel() {
-			finish();
+		async cancel(reason) {
+			try {
+				await reader.cancel(reason);
+			} catch {
+				/* upstream already closed */
+			} finally {
+				finish();
+			}
 		},
 	});
 }
@@ -495,26 +908,42 @@ function ensureCap(path: string, body: any): { injected: boolean; cap: number } 
 }
 
 function statusPayload() {
-	const out: Record<string, unknown> = { now: new Date().toISOString(), upstream: UPSTREAM, defaultMaxTokens: DEFAULT_MAX_TOKENS };
+	const now = Date.now();
+	const out: Record<string, unknown> = { now: new Date(now).toISOString(), upstream: UPSTREAM, defaultMaxTokens: DEFAULT_MAX_TOKENS };
 	for (const fam of ["kimi", "dsv4"] as Family[]) {
-		const st = roll(fam);
+		const st = roll(fam, now);
 		const lim = LIMITS[fam];
 		out[fam] = {
 			window: st.window,
-			windowResetsInMs: msToNextWindow(),
+			windowResetsInMs: msToNextWindow(now),
 			inputUsed: Math.round(st.inUsed),
 			inputLimit: lim.inPerMin,
 			outputUsed: Math.round(st.outUsed),
 			outputLimit: lim.outPerMin,
 			burstInput: Math.round(st.burstIn),
 			burstOutput: Math.round(st.burstOut),
+			burstInputActive: st.burstInActive,
+			burstOutputActive: st.burstOutActive,
 			pending: st.pending,
-			holdForMs: Math.max(0, st.holdUntil - Date.now()),
+			holdForMs: Math.max(0, st.holdUntil - now),
 			serverSeen: st.serverSeen,
 		};
 	}
 	out.recent = recent.slice(-20);
 	return out;
+}
+
+async function passthroughFetch(target: string, init: RequestInit): Promise<Response> {
+	try {
+		const upstreamRes = await fetch(target, init);
+		const h = new Headers(upstreamRes.headers);
+		h.delete("content-encoding");
+		h.delete("content-length");
+		return new Response(upstreamRes.body, { status: upstreamRes.status, headers: h });
+	} catch (err) {
+		if (init.signal?.aborted) return new Response(null, { status: 499 });
+		return Response.json({ error: { type: "upstream_error", message: String(err).slice(0, 300) } }, { status: 502 });
+	}
 }
 
 const apiKey = env.MORPH_API_KEY ?? "";
@@ -523,7 +952,7 @@ const server = Bun.serve({
 	hostname: HOST,
 	port: PORT,
 	idleTimeout: 255,
-	async fetch(req) {
+	async fetch(req, srv) {
 		const url = new URL(req.url);
 		const path = url.pathname;
 
@@ -534,18 +963,17 @@ const server = Bun.serve({
 		const headers = new Headers(req.headers);
 		headers.delete("host");
 		headers.delete("content-length");
-		if (!headers.get("authorization") && apiKey) headers.set("authorization", `Bearer ${apiKey}`);
+		if (!headers.get("authorization") && !headers.get("x-api-key") && apiKey) {
+			headers.set("authorization", `Bearer ${apiKey}`);
+		}
 
 		if (!GOVERNED.has(path) || req.method !== "POST") {
-			const upstreamRes = await fetch(target, {
+			return passthroughFetch(target, {
 				method: req.method,
 				headers,
 				body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(),
+				signal: req.signal,
 			});
-			const h = new Headers(upstreamRes.headers);
-			h.delete("content-encoding");
-			h.delete("content-length");
-			return new Response(upstreamRes.body, { status: upstreamRes.status, headers: h });
 		}
 
 		const raw = await req.text();
@@ -553,12 +981,21 @@ const server = Bun.serve({
 		try {
 			body = JSON.parse(raw);
 		} catch {
-			const passthrough = await fetch(target, { method: "POST", headers, body: raw });
-			return new Response(passthrough.body, { status: passthrough.status, headers: passthrough.headers });
+			return passthroughFetch(target, { method: "POST", headers, body: raw, signal: req.signal });
+		}
+		if (!body || typeof body !== "object" || Array.isArray(body)) {
+			return passthroughFetch(target, { method: "POST", headers, body: raw, signal: req.signal });
 		}
 
-		const model: string = body.model ?? "unknown";
+		const model: string = typeof body.model === "string" && body.model.trim() !== "" ? body.model : "unknown";
 		const fam = familyOf(model);
+		if (fam === null) {
+			return passthroughFetch(target, { method: "POST", headers, body: raw, signal: req.signal });
+		}
+
+		// Governed requests may wait up to MAX_WAIT_MS (default 600s) or stream slowly.
+		srv.timeout(req, 0);
+
 		const injection = ensureCap(path, body);
 		if (INCLUDE_USAGE && body.stream && path === "/v1/chat/completions") {
 			body.stream_options = { include_usage: true, ...(body.stream_options ?? {}) };
@@ -570,38 +1007,63 @@ const server = Bun.serve({
 
 		let res: Reservation;
 		try {
-			res = await acquire(fam, inEst, maxTok);
+			res = await acquire(fam, inEst, maxTok, req.signal);
 		} catch {
+			const elapsed = Date.now() - t0;
+			if (req.signal.aborted) {
+				log({
+					t: new Date().toISOString(),
+					model,
+					family: fam,
+					status: 499,
+					waitMs: elapsed,
+					attempts: 0,
+					inEst,
+					outRes: maxTok,
+					fromBurst: false,
+					stream: Boolean(body.stream),
+					ms: elapsed,
+					note: "client-aborted",
+				});
+				return new Response(null, { status: 499 });
+			}
 			log({
 				t: new Date().toISOString(),
 				model,
 				family: fam,
 				status: 429,
-				waitMs: Date.now() - t0,
+				waitMs: elapsed,
 				attempts: 0,
 				inEst,
 				outRes: maxTok,
 				fromBurst: false,
 				stream: Boolean(body.stream),
-				ms: Date.now() - t0,
+				ms: elapsed,
 				note: "local-gate-timeout",
 			});
 			return Response.json(
 				{ error: { type: "rate_limit_error", message: "morph-governor: local budget wait exceeded" } },
-				{ status: 429, headers: { "retry-after": String(Math.ceil(msToNextWindow() / 1000)) } },
+				{ status: 429, headers: { "retry-after": String(Math.max(1, Math.ceil(msToNextWindow() / 1000))) } },
 			);
 		}
 
+		const queueWaitMs = Date.now() - t0;
 		let usage: { inTok?: number; outTok?: number } = {};
 		const finishRow = (status: number, attempt: Attempt, isStream: boolean, note?: string) => {
-			settle(res, usage.inTok ?? null, usage.outTok ?? null);
+			const is2xx = status >= 200 && status < 300;
+			const defaultTok = is2xx ? null : 0;
+			settle(res, usage.inTok ?? defaultTok, usage.outTok ?? defaultTok, attempt.billedWindow);
+			const streamUnusedOut =
+				isStream && is2xx && usage.outTok !== undefined ? Math.max(0, res.outReserved - usage.outTok) : 0;
+			applyServerSync(fam, attempt.serverSnap, streamUnusedOut);
 			const seen = state[fam].serverSeen;
 			log({
 				t: new Date().toISOString(),
 				model,
 				family: fam,
 				status,
-				waitMs: attempt.waitMs,
+				waitMs: queueWaitMs,
+				upstreamMs: attempt.upstreamMs,
 				attempts: attempt.attempts,
 				inEst,
 				inActual: usage.inTok,
@@ -623,23 +1085,25 @@ const server = Bun.serve({
 
 		let attempt: Attempt;
 		try {
-			attempt = await callUpstream(fam, target, { method: "POST", headers, body: JSON.stringify(body) });
+			attempt = await callUpstream(fam, target, { method: "POST", headers, body: JSON.stringify(body) }, req.signal);
 		} catch (err) {
-			settle(res, null, null);
+			settle(res, 0, 0);
+			const aborted = req.signal.aborted;
 			log({
 				t: new Date().toISOString(),
 				model,
 				family: fam,
-				status: 599,
-				waitMs: Date.now() - t0,
+				status: aborted ? 499 : 599,
+				waitMs: queueWaitMs,
 				attempts: 1,
 				inEst,
 				outRes: maxTok,
 				fromBurst: res.fromBurst,
 				stream: Boolean(body.stream),
 				ms: Date.now() - t0,
-				note: String(err).slice(0, 200),
+				note: aborted ? "client-aborted" : String(err).slice(0, 200),
 			});
+			if (aborted) return new Response(null, { status: 499 });
 			return Response.json({ error: { type: "upstream_error", message: String(err).slice(0, 300) } }, { status: 502 });
 		}
 
@@ -647,8 +1111,10 @@ const server = Bun.serve({
 		upstreamHeaders.delete("content-encoding");
 		upstreamHeaders.delete("content-length");
 
+		const contentType = (attempt.response.headers.get("content-type") ?? "").toLowerCase();
 		const isStream =
-			Boolean(body.stream) || (attempt.response.headers.get("content-type") ?? "").includes("event-stream");
+			contentType.includes("event-stream") ||
+			(Boolean(body.stream) && attempt.response.ok && !contentType.includes("json"));
 
 		if (!attempt.response.body) {
 			finishRow(attempt.response.status, attempt, isStream, "empty-body");
@@ -663,13 +1129,37 @@ const server = Bun.serve({
 					if (u.outTok !== undefined) usage.outTok = u.outTok;
 				},
 				() => finishRow(attempt.response.status, attempt, true),
+				req.signal,
 			);
-			// Drain our own wrapper into the response body while the ledger
-			// settles from the wrapper's close handler.
 			return new Response(streamBody, { status: attempt.response.status, headers: upstreamHeaders });
 		}
 
-		const text = await attempt.response.text();
+		let text: string;
+		try {
+			text = await attempt.response.text();
+		} catch (err) {
+			settle(res, 0, 0, attempt.billedWindow);
+			applyServerSync(fam, attempt.serverSnap);
+			const aborted = req.signal.aborted;
+			log({
+				t: new Date().toISOString(),
+				model,
+				family: fam,
+				status: aborted ? 499 : 599,
+				waitMs: queueWaitMs,
+				upstreamMs: attempt.upstreamMs,
+				attempts: attempt.attempts,
+				inEst,
+				outRes: maxTok,
+				fromBurst: res.fromBurst,
+				stream: false,
+				ms: Date.now() - t0,
+				note: aborted ? "client-aborted" : String(err).slice(0, 200),
+			});
+			if (aborted) return new Response(null, { status: 499 });
+			return Response.json({ error: { type: "upstream_error", message: String(err).slice(0, 300) } }, { status: 502 });
+		}
+
 		let parsed: any = null;
 		try {
 			parsed = JSON.parse(text);

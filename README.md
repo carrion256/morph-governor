@@ -43,25 +43,27 @@ Ceilings (per key, Ultra plan): Kimi rows 24,290 in / 6,162 out; `morph-dsv41fla
 
 ## Endpoints
 
-Governed (POST only): `/v1/chat/completions`, `/v1/messages`, `/v1/responses`.
-Pass-through: everything else, including `/v1/models`.
+Governed (POST only, for `kimi` and `dsv4` models): `/v1/chat/completions`, `/v1/messages`, `/v1/responses`.
+Pass-through: everything else, including `/v1/models` and unrecognized model names.
 Control: `GET /__governor/health`, `GET /__governor/status` (per-family budget, burst, hold, last 20 requests).
 
 ## Config
 
 | env | default | meaning |
 | --- | --- | --- |
-| `MORPH_GOVERNOR_PORT` | `8322` | listen port (127.0.0.1) |
+| `MORPH_GOVERNOR_HOST` | `127.0.0.1` | listen address |
+| `MORPH_GOVERNOR_PORT` | `8322` | listen port |
 | `MORPH_UPSTREAM` | `https://api.morphllm.com` | upstream base URL |
-| `MORPH_API_KEY` | unset | injected only when the client sent no `authorization` |
+| `MORPH_API_KEY` | unset | injected only when the client sent neither `authorization` nor `x-api-key` |
 | `MORPH_GOVERNOR_DEFAULT_MAX_TOKENS` | `16384` | cap injected into requests that carry none |
 | `MORPH_GOVERNOR_MAX_WAIT_MS` | `600000` | how long a request may queue before a local 429 |
 | `MORPH_GOVERNOR_MAX_HOLD_MS` | `20000` | ceiling on a single 429 backoff |
 | `MORPH_GOVERNOR_RETRIES` | `4` | upstream attempts per request (quota 429s) |
-| `MORPH_GOVERNOR_OVERLOAD_RETRIES` | `8` | attempts allowed for `service_overloaded` |
-| `MORPH_GOVERNOR_OVERLOAD_DEADLINE_MS` | `90000` | wall-clock ceiling on overload retries |
+| `MORPH_GOVERNOR_OVERLOAD_RETRIES` | `3` | attempts allowed for `service_overloaded` |
+| `MORPH_GOVERNOR_OVERLOAD_DEADLINE_MS` | `25000` | wall-clock ceiling on overload retries |
+| `MORPH_GOVERNOR_INCLUDE_USAGE` | `0` | set `1` to inject `stream_options.include_usage` on `/v1/chat/completions` streams |
 | `MORPH_GOVERNOR_LIMITS_JSON` | unset | override the published ceilings per family |
-| `MORPH_GOVERNOR_LOG` | `$HOME/.local/state/morph-governor/requests.jsonl` | one JSON row per request |
+| `MORPH_GOVERNOR_LOG` | `$STATE_DIRECTORY/requests.jsonl` (fallback `$XDG_STATE_HOME/morph-governor` or `$HOME/.local/state/morph-governor`) | one JSON row per request |
 | `MORPH_GOVERNOR_WINDOW_MS` | `60000` | window length, for tests only |
 
 ## Run
@@ -95,11 +97,13 @@ omp: `~/.omp/agent/models.yml`. Hermes profiles: `providers.morph.base_url` in e
 bun test
 ```
 
-Thirteen cases against `mock.ts`, which reproduces the documented server: minute window, burst
-reserve, header publication, quota 429 with `Retry-After`, `service_overloaded` 429, and
-`usage`-bearing SSE. Covers cap detection and injection, minute-then-burst admission, queueing
-when the window is spent, local 429 on a request larger than a whole window, 429 absorption,
-header resync, stream integrity, and JSONL output.
+Twenty-four cases against `mock.ts`, which reproduces the documented server: minute window, burst
+reserve and refill lock, header publication, unused `max_tokens` refund, quota 429 with
+`Retry-After`, `service_overloaded` 429, and `usage`-bearing SSE (`/v1/chat/completions`,
+`/v1/messages`, `/v1/responses`). Covers cap detection and injection, minute-then-burst admission,
+queueing and settle wakeups, fail-fast local 429 on oversized requests, client aborts, 429
+absorption and hold preservation, post-settle header resync, stream cancellation and integrity,
+passthrough edge cases, startup/state-directory resilience, and JSONL output.
 
 ## Limits
 
@@ -110,6 +114,6 @@ header resync, stream integrity, and JSONL output.
   `MORPH_GOVERNOR_LIMITS_JSON` if plans change.
 - Whether Morph prices `max_completion_tokens` against the minute exactly like `max_tokens` is not
   verified; the governor counts whichever cap the client sent.
-- Capacity overload (`service_overloaded`) is upstream state, not budget. It gets its own attempt
-  ladder (8 attempts inside 90 s) because it clears in tens of seconds; a sustained overload still
-  surfaces as 429 to the client.
+- Capacity overload (`service_overloaded`) is upstream state, not budget. It gets its own bounded
+  attempt ladder (3 attempts inside 25 s) so a sustained overload surfaces quickly as 429 and lets
+  the client's fallback chain take over.

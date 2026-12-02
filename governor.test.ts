@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { rmSync } from "node:fs";
 
 const HERE = import.meta.dir;
 
@@ -10,8 +11,10 @@ interface PairOpts {
 	outPerMin: number;
 	burstIn: number;
 	burstOut: number;
+	refillMs?: number;
 	maxWaitMs?: number;
 	defaultMax?: number;
+	overloadDeadlineMs?: number;
 	logPath: string;
 }
 
@@ -19,9 +22,20 @@ interface Pair {
 	opts: PairOpts;
 	kill: () => void;
 	status: () => Promise<any>;
-	post: (body: any, headers?: Record<string, string>) => Promise<{ status: number; text: string; ms: number; headers: Headers }>;
+	post: (
+		body: any,
+		headers?: Record<string, string>,
+		path?: string,
+		signal?: AbortSignal,
+	) => Promise<{ status: number; text: string; ms: number; headers: Headers }>;
+	postRaw: (
+		raw: string,
+		headers?: Record<string, string>,
+		path?: string,
+	) => Promise<{ status: number; text: string; ms: number; headers: Headers }>;
 	waitNextWindow: () => Promise<void>;
 	mockLog: () => Promise<any>;
+	mockReset: () => Promise<void>;
 }
 
 async function waitFor(url: string, ms = 8000) {
@@ -50,10 +64,18 @@ async function spawnPair(opts: PairOpts): Promise<Pair> {
 			MOCK_OUT_PER_MIN: String(opts.outPerMin),
 			MOCK_BURST_IN: String(opts.burstIn),
 			MOCK_BURST_OUT: String(opts.burstOut),
+			...(opts.refillMs !== undefined ? { MOCK_REFILL_MS: String(opts.refillMs) } : {}),
 		},
 		stdout: "ignore",
 		stderr: "inherit",
 	});
+	const limitObj = {
+		inPerMin: opts.inPerMin,
+		outPerMin: opts.outPerMin,
+		burstIn: opts.burstIn,
+		burstOut: opts.burstOut,
+		...(opts.refillMs !== undefined ? { refillMs: opts.refillMs } : {}),
+	};
 	const gov = Bun.spawn(["bun", "run", `${HERE}/governor.ts`], {
 		env: {
 			...process.env,
@@ -62,12 +84,12 @@ async function spawnPair(opts: PairOpts): Promise<Pair> {
 			MORPH_API_KEY: "test-key",
 			MORPH_GOVERNOR_WINDOW_MS: String(opts.windowMs),
 			MORPH_GOVERNOR_DEFAULT_MAX_TOKENS: String(opts.defaultMax ?? 50),
-			MORPH_GOVERNOR_LIMITS_JSON: JSON.stringify({
-				dsv4: { inPerMin: opts.inPerMin, outPerMin: opts.outPerMin, burstIn: opts.burstIn, burstOut: opts.burstOut },
-				kimi: { inPerMin: opts.inPerMin, outPerMin: opts.outPerMin, burstIn: opts.burstIn, burstOut: opts.burstOut },
-			}),
+			MORPH_GOVERNOR_LIMITS_JSON: JSON.stringify({ dsv4: limitObj, kimi: limitObj }),
 			MORPH_GOVERNOR_MAX_WAIT_MS: String(opts.maxWaitMs ?? 5000),
 			MORPH_GOVERNOR_RETRIES: "3",
+			...(opts.overloadDeadlineMs !== undefined
+				? { MORPH_GOVERNOR_OVERLOAD_DEADLINE_MS: String(opts.overloadDeadlineMs) }
+				: {}),
 			MORPH_GOVERNOR_LOG: opts.logPath,
 		},
 		stdout: "ignore",
@@ -84,12 +106,24 @@ async function spawnPair(opts: PairOpts): Promise<Pair> {
 		},
 		status: () => fetch(`http://127.0.0.1:${opts.govPort}/__governor/status`).then(r => r.json()),
 		mockLog: () => fetch(`http://127.0.0.1:${opts.mockPort}/__mock/last`).then(r => r.json()),
-		post: async (body, headers = {}) => {
+		mockReset: () => fetch(`http://127.0.0.1:${opts.mockPort}/__mock/reset`).then(() => {}),
+		post: async (body, headers = {}, path = "/v1/chat/completions", signal) => {
 			const t0 = Date.now();
-			const r = await fetch(`http://127.0.0.1:${opts.govPort}/v1/chat/completions`, {
+			const r = await fetch(`http://127.0.0.1:${opts.govPort}${path}`, {
 				method: "POST",
 				headers: { "content-type": "application/json", ...headers },
 				body: JSON.stringify(body),
+				signal,
+			});
+			const text = await r.text();
+			return { status: r.status, text, ms: Date.now() - t0, headers: r.headers };
+		},
+		postRaw: async (raw, headers = {}, path = "/v1/chat/completions") => {
+			const t0 = Date.now();
+			const r = await fetch(`http://127.0.0.1:${opts.govPort}${path}`, {
+				method: "POST",
+				headers: { "content-type": "application/json", ...headers },
+				body: raw,
 			});
 			const text = await r.text();
 			return { status: r.status, text, ms: Date.now() - t0, headers: r.headers };
@@ -226,43 +260,58 @@ describe("morph-governor", () => {
 		expect(elapsed).toBeGreaterThan(500);
 	}, 30000);
 
-	test("refuses a request larger than a whole window of capacity, with Retry-After", async () => {
-		await bigP.waitNextWindow();
-		const r = await bigP.post(mkBody("morph-dsv41flash", 2000, { max_tokens: 20 }));
+	test("refuses a request larger than a whole window of capacity immediately, with Retry-After", async () => {
+		await waitP.waitNextWindow();
+		const r = await waitP.post(mkBody("morph-dsv41flash", 2000, { max_tokens: 20 }));
 		expect(r.status).toBe(429);
-		expect(r.headers.get("retry-after")).toBeTruthy();
+		// Must fail fast instead of stalling for waitP's 5000ms MAX_WAIT_MS.
+		expect(r.ms).toBeLessThan(500);
+		expect(Number(r.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
 		expect(r.text).toContain("local budget wait exceeded");
-		const st = await bigP.status();
+		const st = await waitP.status();
 		expect(st.recent.at(-1).note).toBe("local-gate-timeout");
 	}, 20000);
 
-	test("absorbs an upstream 429: honors Retry-After and retries internally", async () => {
+	test("absorbs an upstream quota 429: honors Retry-After, sets hold, and records codes", async () => {
 		await p.waitNextWindow();
-		const r = await p.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), { "x-mock-429": "case-a" });
+		const req = p.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
+			"x-mock-429": "case-a",
+			"x-mock-retry-after": "1",
+		});
+		await Bun.sleep(150);
+		const mid = await p.status();
+		expect(mid.dsv4.holdForMs).toBeGreaterThan(200);
+		const r = await req;
 		expect(r.status).toBe(200);
 		const st = await p.status();
 		const row = st.recent.at(-1);
 		expect(row.attempts).toBeGreaterThanOrEqual(2);
 		expect(row.holdMs).toBeGreaterThanOrEqual(900);
+		expect(row.codes).toEqual(["rate_limit_exceeded"]);
+		expect(typeof row.upstreamMs).toBe("number");
 	}, 20000);
 
-	test("gives up on a sustained capacity overload quickly so the caller can fall back", async () => {
+	test("gives up on a sustained capacity overload quickly and does not overcount holdMs or burn budget", async () => {
 		await p.waitNextWindow();
 		const t0 = Date.now();
-		// A sustained overload: the client needs its 429 back while its own fallback is still useful.
-		const r = await p.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
+		const r = await p.post(mkBody("morph-dsv41flash", 120, { max_tokens: 100 }), {
 			"x-mock-overload": "ov-9",
 			"x-mock-overload-times": "9",
 		});
 		const elapsed = Date.now() - t0;
 		expect(r.status).toBe(429);
 		expect(elapsed).toBeLessThan(30_000);
-		const row = (await p.status()).recent.at(-1);
+		const st = await p.status();
+		const row = st.recent.at(-1);
 		expect(row.attempts).toBe(3);
+		// 3 attempts = 2 sleeps of 2000ms (the exhausted 3rd attempt does not sleep).
+		expect(row.holdMs).toBe(4000);
 		expect(row.upCode).toBe("service_overloaded");
 		expect(row.codes).toEqual(["service_overloaded", "service_overloaded", "service_overloaded"]);
-		// It is upstream weather, not budget: the family must stay usable.
-		expect((await p.status()).dsv4.holdForMs).toBeLessThan(1000);
+		// Upstream weather, not budget: family stays usable and failed request releases its reservation.
+		expect(st.dsv4.holdForMs).toBeLessThan(1000);
+		expect(st.dsv4.inputUsed).toBe(0);
+		expect(st.dsv4.outputUsed).toBe(0);
 	}, 40000);
 
 	test("backs off a service_overloaded 429 without freezing the whole family", async () => {
@@ -272,21 +321,181 @@ describe("morph-governor", () => {
 		const st = await p.status();
 		const row = st.recent.at(-1);
 		expect(row.attempts).toBeGreaterThanOrEqual(2);
-		// The transient overload must not leave a family-wide hold behind.
+		expect(row.codes).toEqual(["service_overloaded"]);
 		expect(st.dsv4.holdForMs).toBeLessThan(500);
 	});
 
-	test("adopts server-reported remaining over local arithmetic", async () => {
+	test("adopts divergent server-reported remaining over local arithmetic after settle", async () => {
 		await p.waitNextWindow();
-		await p.post(mkBody("morph-dsv41flash", 60, { max_tokens: 10 }));
+		// External client consumed 70 tokens on the server; our request uses 60 -> server reports remaining 70 (130 used).
+		const r = await p.post(mkBody("morph-dsv41flash", 60, { max_tokens: 10 }), { "x-mock-external-in-used": "70" });
+		expect(r.status).toBe(200);
 		const st = await p.status();
-		expect(st.dsv4.serverSeen.inRemaining).toBeGreaterThanOrEqual(0);
-		expect(Math.round(st.dsv4.inputUsed)).toBe(main.inPerMin - Math.round(st.dsv4.serverSeen.inRemaining));
-		expect(st.dsv4.inputUsed).toBeGreaterThan(0);
+		expect(st.dsv4.pending).toBe(0);
+		expect(st.dsv4.serverSeen.inRemaining).toBe(70);
+		expect(st.dsv4.inputUsed).toBe(130);
 	});
 
-	test("streams SSE bytes intact and settles output from the usage frame", async () => {
+	test("does not wipe sibling burst reservation when concurrent request receives headers", async () => {
+		const iso = await spawnPair({
+			mockPort: 8405,
+			govPort: 8406,
+			windowMs: 5000,
+			inPerMin: 200,
+			outPerMin: 150,
+			burstIn: 400,
+			burstOut: 300,
+			logPath: `${HERE}/.test-out/requests-conc.jsonl`,
+		});
+		try {
+			await iso.waitNextWindow();
+			// Fill minute bucket first.
+			expect((await iso.post(mkBody("morph-dsv41flash", 200, { max_tokens: 10 }))).status).toBe(200);
+			// Request A finishes quickly (draws 100 burst); Request B is delayed (draws 150 burst).
+			const reqB = iso.post(mkBody("morph-dsv41flash", 150, { max_tokens: 10 }), { "x-mock-delay-ms": "400" });
+			await Bun.sleep(40);
+			const reqA = await iso.post(mkBody("morph-dsv41flash", 100, { max_tokens: 10 }));
+			expect(reqA.status).toBe(200);
+			// While B is still in flight (pending === 1), B's 150 burst reservation must NOT be wiped to A's 300 remaining.
+			const mid = await iso.status();
+			expect(mid.dsv4.pending).toBe(1);
+			expect(mid.dsv4.burstInput).toBeLessThanOrEqual(160);
+			expect((await reqB).status).toBe(200);
+			const end = await iso.status();
+			expect(end.dsv4.pending).toBe(0);
+			expect(end.dsv4.burstInput).toBeLessThanOrEqual(160);
+		} finally {
+			iso.kill();
+		}
+	}, 20000);
+
+	test("spent burst clears burstActive and refuses partial refill draws, and syncs server burst state", async () => {
+		const iso = await spawnPair({
+			mockPort: 8407,
+			govPort: 8408,
+			windowMs: 3000,
+			inPerMin: 200,
+			outPerMin: 150,
+			burstIn: 200,
+			burstOut: 200,
+			refillMs: 10_000,
+			maxWaitMs: 600,
+			logPath: `${HERE}/.test-out/requests-burst.jsonl`,
+		});
+		try {
+			await iso.waitNextWindow();
+			// Exhaust full minute (200) + full burst (200) -> burstIn hits 0, burstInputActive must clear.
+			expect((await iso.post(mkBody("morph-dsv41flash", 200, { max_tokens: 10 }))).status).toBe(200);
+			expect((await iso.post(mkBody("morph-dsv41flash", 200, { max_tokens: 10 }))).status).toBe(200);
+			// Wait 600ms so burst refills partially (~12 tokens) without filling.
+			await Bun.sleep(600);
+			const stRefill = await iso.status();
+			expect(stRefill.dsv4.burstInput).toBeGreaterThan(5);
+			expect(stRefill.dsv4.burstInput).toBeLessThan(180);
+			expect(stRefill.dsv4.burstInputActive).toBe(false);
+			// Attempting a 10-token request in the spent minute must NOT draw from the refilling reserve.
+			const blocked = await iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }));
+			expect(blocked.status).toBe(429);
+
+			// Server burst state header sync: "active" enables partial burst, "refilling" disables it.
+			await iso.waitNextWindow();
+			expect(
+				(
+					await iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
+						"x-mock-burst-state": "active",
+						"x-mock-burst-in-remaining": "100",
+					})
+				).status,
+			).toBe(200);
+			expect((await iso.status()).dsv4.burstInputActive).toBe(true);
+
+			expect(
+				(
+					await iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
+						"x-mock-burst-state": "refilling",
+						"x-mock-burst-in-remaining": "100",
+					})
+				).status,
+			).toBe(200);
+			expect((await iso.status()).dsv4.burstInputActive).toBe(false);
+		} finally {
+			iso.kill();
+		}
+	}, 20000);
+
+	test("releases reservation on non-2xx error even without Morph headers and preserves serverSeen", async () => {
 		await p.waitNextWindow();
+		// Populate serverSeen first.
+		expect((await p.post(mkBody("morph-dsv41flash", 20, { max_tokens: 10 }))).status).toBe(200);
+		const before = await p.status();
+		expect(before.dsv4.serverSeen.inRemaining).toBe(180);
+
+		// Headerless 502 must release its reservation (150 in / 100 out) and keep previous serverSeen intact.
+		const errRes = await p.post(mkBody("morph-dsv41flash", 150, { max_tokens: 100 }), {
+			"x-mock-status": "502",
+			"x-mock-no-morph-headers": "1",
+		});
+		expect(errRes.status).toBe(502);
+		const after = await p.status();
+		expect(after.dsv4.inputUsed).toBe(20);
+		expect(after.dsv4.outputUsed).toBe(10);
+		expect(after.dsv4.serverSeen.inRemaining).toBe(180);
+	});
+
+	test("subtracts cached prompt tokens and parses /v1/messages and /v1/responses streaming usage", async () => {
+		await p.waitNextWindow();
+		// 1) OpenAI chat cached_tokens fallback (without uncached_input_tokens).
+		const rChat = await p.post(mkBody("morph-dsv41flash", 100, { max_tokens: 20 }), {
+			"x-mock-cached-in": "80",
+			"x-mock-omit-uncached": "1",
+			"x-mock-no-morph-headers": "1",
+		});
+		expect(rChat.status).toBe(200);
+		let st = await p.status();
+		expect(st.recent.at(-1).inActual).toBe(20);
+		expect(st.dsv4.inputUsed).toBe(20);
+
+		// 2) Anthropic /v1/messages SSE (message_start message.usage + message_delta usage).
+		await p.waitNextWindow();
+		const rMsg = await p.post(
+			mkBody("morph-dsv41flash", 40, { max_tokens: 30, stream: true }),
+			{
+				"x-mock-stream-format": "messages",
+				"x-mock-cached-in": "20",
+				"x-mock-no-morph-headers": "1",
+			},
+			"/v1/messages",
+		);
+		expect(rMsg.status).toBe(200);
+		st = await p.status();
+		// uncached (20) + cache_creation_input_tokens (5) = 25; output = 10.
+		expect(st.recent.at(-1).inActual).toBe(25);
+		expect(st.recent.at(-1).outActual).toBe(10);
+		expect(st.dsv4.inputUsed).toBe(25);
+		expect(st.dsv4.outputUsed).toBe(10);
+
+		// 3) OpenAI /v1/responses SSE (response.completed response.usage).
+		await p.waitNextWindow();
+		const rResp = await p.post(
+			mkBody("morph-dsv41flash", 50, { max_output_tokens: 25, stream: true }),
+			{
+				"x-mock-stream-format": "responses",
+				"x-mock-cached-in": "35",
+				"x-mock-no-morph-headers": "1",
+			},
+			"/v1/responses",
+		);
+		expect(rResp.status).toBe(200);
+		st = await p.status();
+		expect(st.recent.at(-1).inActual).toBe(15);
+		expect(st.recent.at(-1).outActual).toBe(10);
+		expect(st.dsv4.inputUsed).toBe(15);
+		expect(st.dsv4.outputUsed).toBe(10);
+	}, 20000);
+
+	test("streams SSE bytes intact, handles >64KB frames, unterminated final lines, and usage-free resync", async () => {
+		await p.waitNextWindow();
+		// Standard SSE
 		const r = await p.post(mkBody("morph-dsv41flash", 20, { max_tokens: 40, stream: true }));
 		expect(r.status).toBe(200);
 		const frames = r.text.split("\n\n").filter(f => f.startsWith("data:"));
@@ -294,12 +503,420 @@ describe("morph-governor", () => {
 		expect(r.text).toContain('"content":"t0"');
 		expect(r.text).toContain('"content":"t4"');
 		expect(r.text.trimEnd().endsWith("[DONE]")).toBe(true);
+		let st = await p.status();
+		expect(st.recent.at(-1).stream).toBe(true);
+		expect(st.recent.at(-1).outActual).toBe(10);
+		expect(st.dsv4.outputUsed).toBe(10);
+
+		// >64KB SSE frame (100KB) must still extract usage without truncation.
+		await p.waitNextWindow();
+		const rBig = await p.post(mkBody("morph-dsv41flash", 20, { max_tokens: 40, stream: true }), {
+			"x-mock-stream-format": "large-line",
+			"x-mock-no-morph-headers": "1",
+		});
+		expect(rBig.status).toBe(200);
+		expect(rBig.text.length).toBeGreaterThan(100_000);
+		st = await p.status();
+		expect(st.recent.at(-1).inActual).toBe(20);
+		expect(st.recent.at(-1).outActual).toBe(10);
+
+		// Final SSE line without trailing newline must still be parsed on EOF flush.
+		await p.waitNextWindow();
+		const rTail = await p.post(mkBody("morph-dsv41flash", 20, { max_tokens: 40, stream: true }), {
+			"x-mock-stream-format": "no-trailing-newline",
+			"x-mock-no-morph-headers": "1",
+		});
+		expect(rTail.status).toBe(200);
+		st = await p.status();
+		expect(st.recent.at(-1).inActual).toBe(20);
+		expect(st.recent.at(-1).outActual).toBe(10);
+
+		// Stream with no usage frame still resyncs uncached input from Morph headers.
+		await p.waitNextWindow();
+		const rNoUsage = await p.post(mkBody("morph-dsv41flash", 100, { max_tokens: 20, stream: true }), {
+			"x-mock-stream-format": "no-usage",
+			"x-mock-cached-in": "90",
+		});
+		expect(rNoUsage.status).toBe(200);
+		st = await p.status();
+		expect(st.recent.at(-1).inActual).toBeUndefined();
+		expect(st.dsv4.inputUsed).toBe(10);
+	}, 20000);
+
+	test("cancels upstream stream and settles when client disconnects mid-stream", async () => {
+		await p.waitNextWindow();
+		const beforeCancel = (await p.mockLog()).streamCancelCount;
+		const ac = new AbortController();
+		const res = await fetch(`http://127.0.0.1:${main.govPort}/v1/chat/completions`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"x-mock-stream-format": "slow-chunks",
+			},
+			body: JSON.stringify(mkBody("morph-dsv41flash", 20, { max_tokens: 40, stream: true })),
+			signal: ac.signal,
+		});
+		expect(res.status).toBe(200);
+		const reader = res.body!.getReader();
+		const first = await reader.read();
+		expect(first.done).toBe(false);
+		ac.abort();
+		await reader.cancel().catch(() => {});
+		await Bun.sleep(200);
 		const st = await p.status();
-		const row = st.recent.at(-1);
-		expect(row.stream).toBe(true);
-		expect(row.outActual).toBe(10);
-		expect(row.status).toBe(200);
-	});
+		expect(st.dsv4.pending).toBe(0);
+		const afterCancel = (await p.mockLog()).streamCancelCount;
+		expect(afterCancel).toBeGreaterThan(beforeCancel);
+	}, 15000);
+
+	test("client abort during acquire() never reaches upstream, and abort during callUpstream() cancels fetch", async () => {
+		const iso = await spawnPair({
+			mockPort: 8409,
+			govPort: 8410,
+			windowMs: 5000,
+			inPerMin: 200,
+			outPerMin: 150,
+			burstIn: 200,
+			burstOut: 200,
+			logPath: `${HERE}/.test-out/requests-abort.jsonl`,
+		});
+		try {
+			await iso.waitNextWindow();
+			// 1) Abort during callUpstream() cancels upstream and releases reservation.
+			const acUp = new AbortController();
+			setTimeout(() => acUp.abort(), 150);
+			let threw = false;
+			try {
+				await iso.post(
+					mkBody("morph-dsv41flash", 100, { max_tokens: 50 }),
+					{ "x-mock-delay-ms": "1500" },
+					"/v1/chat/completions",
+					acUp.signal,
+				);
+			} catch {
+				threw = true;
+			}
+			expect(threw).toBe(true);
+			await Bun.sleep(150);
+			expect((await iso.mockLog()).abortCount).toBeGreaterThanOrEqual(1);
+			let st = await iso.status();
+			expect(st.dsv4.pending).toBe(0);
+			expect(st.dsv4.inputUsed).toBe(0);
+
+			// 2) Abort while queued in acquire() never calls upstream.
+			await iso.waitNextWindow();
+			expect((await iso.post(mkBody("morph-kimik31", 200, { max_tokens: 10 }))).status).toBe(200);
+			expect((await iso.post(mkBody("morph-kimik31", 200, { max_tokens: 10 }))).status).toBe(200);
+			const reqsBefore = (await iso.mockLog()).totalRequests;
+			const acQueue = new AbortController();
+			setTimeout(() => acQueue.abort(), 150);
+			threw = false;
+			try {
+				await iso.post(mkBody("morph-kimik31", 100, { max_tokens: 10 }), {}, "/v1/chat/completions", acQueue.signal);
+			} catch {
+				threw = true;
+			}
+			expect(threw).toBe(true);
+			await Bun.sleep(150);
+			expect((await iso.mockLog()).totalRequests).toBe(reqsBefore);
+			st = await iso.status();
+			expect(st.kimi.pending).toBe(0);
+			expect(st.recent.at(-1).note).toBe("client-aborted");
+		} finally {
+			iso.kill();
+		}
+	}, 25000);
+
+	test("settle() accounts for underestimated input, refunds burst first on cached split, and charges cross-window retries", async () => {
+		const iso = await spawnPair({
+			mockPort: 8411,
+			govPort: 8412,
+			windowMs: 1500,
+			inPerMin: 200,
+			outPerMin: 150,
+			burstIn: 400,
+			burstOut: 300,
+			logPath: `${HERE}/.test-out/requests-settle.jsonl`,
+		});
+		try {
+			// 1) Underestimated input (inEst=50, actualIn=140) must NOT be capped at 50.
+			await iso.waitNextWindow();
+			expect(
+				(
+					await iso.post(mkBody("morph-dsv41flash", 50, { max_tokens: 10 }), {
+						"x-mock-actual-in": "140",
+						"x-mock-no-morph-headers": "1",
+					})
+				).status,
+			).toBe(200);
+			let st = await iso.status();
+			expect(st.dsv4.inputUsed).toBe(140);
+
+			// 2) Split minute+burst whose cached actual fits in minute refunds burst completely.
+			await iso.waitNextWindow();
+			expect(
+				(await iso.post(mkBody("morph-dsv41flash", 150, { max_tokens: 10 }), { "x-mock-no-morph-headers": "1" })).status,
+			).toBe(200);
+			// Next request estimates 150 (splits 50 minute + 100 burst), but cached actual is 40 <= 50.
+			expect(
+				(
+					await iso.post(mkBody("morph-dsv41flash", 150, { max_tokens: 10 }), {
+						"x-mock-cached-in": "110",
+						"x-mock-no-morph-headers": "1",
+					})
+				).status,
+			).toBe(200);
+			st = await iso.status();
+			expect(st.dsv4.inputUsed).toBe(190);
+			expect(st.dsv4.burstInput).toBe(400);
+			expect(st.dsv4.burstInputActive).toBe(false);
+
+			// 3) Cross-window 429 retry charges the new window where upstream accepted it.
+			await iso.waitNextWindow();
+			const w1 = (await iso.status()).dsv4.window;
+			const rCross = await iso.post(mkBody("morph-dsv41flash", 40, { max_tokens: 10 }), {
+				"x-mock-429": "cross-win",
+				"x-mock-retry-after": "2",
+				"x-mock-no-morph-headers": "1",
+			});
+			expect(rCross.status).toBe(200);
+			st = await iso.status();
+			expect(st.dsv4.window).toBeGreaterThan(w1);
+			expect(st.dsv4.inputUsed).toBe(40);
+		} finally {
+			iso.kill();
+		}
+	}, 25000);
+
+	test("wakes queued waiter immediately on settle(), respects holdUntil deadline, and caps base64 image estimates", async () => {
+		// 1) Wakeup on settle(): A reserves all output (150 + 200 = 350), finishes in 250ms using 10 -> B wakes quickly.
+		await waitP.waitNextWindow();
+		const reqA = waitP.post(mkBody("morph-dsv41flash", 20, { max_tokens: 350 }), { "x-mock-delay-ms": "250" });
+		await Bun.sleep(40);
+		const tB = Date.now();
+		const reqB = waitP.post(mkBody("morph-dsv41flash", 20, { max_tokens: 100 }));
+		const [resA, resB] = await Promise.all([reqA, reqB]);
+		const elapsedB = Date.now() - tB;
+		expect(resA.status).toBe(200);
+		expect(resB.status).toBe(200);
+		// Must wake after ~250ms settle, not wait ~5000ms for the next window.
+		expect(elapsedB).toBeLessThan(1500);
+		const stWait = await waitP.status();
+		expect(stWait.recent.at(-1).waitMs).toBeGreaterThan(100);
+
+		// 2) holdUntil respects MAX_WAIT_MS deadline (700ms on bigP) instead of waiting 5s.
+		await bigP.waitNextWindow();
+		const holder = bigP.post(mkBody("morph-kimik31", 10, { max_tokens: 10 }), {
+			"x-mock-429": "long-hold",
+			"x-mock-retry-after": "5",
+		});
+		await Bun.sleep(100);
+		const blocked = await bigP.post(mkBody("morph-kimik31", 10, { max_tokens: 10 }));
+		expect(blocked.status).toBe(429);
+		expect(blocked.ms).toBeLessThan(1800);
+		await holder;
+
+		// 3) Base64 image data URI does not inflate inEst by raw base64 length.
+		const imgPair = await spawnPair({
+			mockPort: 8413,
+			govPort: 8414,
+			windowMs: 3000,
+			inPerMin: 3000,
+			outPerMin: 500,
+			burstIn: 3000,
+			burstOut: 500,
+			logPath: `${HERE}/.test-out/requests-img.jsonl`,
+		});
+		try {
+			const bigBase64 = "A".repeat(400_000); // raw would be 100,000 tokens >> 6,000 max capacity
+			const rImg = await imgPair.post({
+				model: "morph-dsv41flash",
+				max_tokens: 20,
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "describe" },
+							{ type: "image_url", image_url: { url: `data:image/png;base64,${bigBase64}` } },
+						],
+					},
+				],
+				_mock_in: 50,
+			});
+			expect(rImg.status).toBe(200);
+			const stImg = await imgPair.status();
+			expect(stImg.recent.at(-1).inEst).toBeLessThan(2000);
+		} finally {
+			imgPair.kill();
+		}
+	}, 30000);
+
+	test("holdUntil is never shortened, overload deadline does not overshoot, and empty headers are ignored", async () => {
+		const iso = await spawnPair({
+			mockPort: 8415,
+			govPort: 8416,
+			windowMs: 5000,
+			inPerMin: 200,
+			outPerMin: 150,
+			burstIn: 400,
+			burstOut: 300,
+			overloadDeadlineMs: 2500,
+			logPath: `${HERE}/.test-out/requests-hold.jsonl`,
+		});
+		try {
+			await iso.waitNextWindow();
+			// 1) Shorter concurrent quota 429 must NOT shorten a 4s hold to 1s.
+			const longReq = iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
+				"x-mock-429": "hold-long",
+				"x-mock-retry-after": "4",
+			});
+			await Bun.sleep(100);
+			const shortReq = iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
+				"x-mock-429": "hold-short",
+				"x-mock-retry-after": "1",
+			});
+			await Bun.sleep(150);
+			const stMid = await iso.status();
+			expect(stMid.dsv4.holdForMs).toBeGreaterThan(2500);
+			await Promise.all([longReq, shortReq]);
+
+			// 2) Overload deadline (2500ms) with Retry-After: 2s sleeps once (2s), stops on attempt 2 (would overshoot to 4s).
+			await iso.waitNextWindow();
+			const ov = await iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
+				"x-mock-overload": "tight-deadline",
+				"x-mock-overload-times": "5",
+				"x-mock-retry-after": "2",
+			});
+			expect(ov.status).toBe(429);
+			expect(ov.ms).toBeLessThan(3200);
+			const ovRow = (await iso.status()).recent.at(-1);
+			expect(ovRow.attempts).toBe(2);
+			expect(ovRow.holdMs).toBe(2000);
+
+			// 3) Empty remaining & retry-after headers are ignored (not parsed as 0).
+			await iso.waitNextWindow();
+			const rEmpty = await iso.post(mkBody("morph-dsv41flash", 30, { max_tokens: 10 }), {
+				"x-mock-empty-headers": "1",
+			});
+			expect(rEmpty.status).toBe(200);
+			const stEmpty = await iso.status();
+			expect(stEmpty.dsv4.inputUsed).toBe(30); // NOT 200 (lim - 0)!
+			expect(stEmpty.dsv4.serverSeen.inRemaining).toBeUndefined();
+		} finally {
+			iso.kill();
+		}
+	}, 30000);
+
+	test("handles non-object JSON, non-string model, gzipped invalid JSON, x-api-key, JSON stream errors, and unknown models", async () => {
+		await p.waitNextWindow();
+		// 1) Non-object valid JSON and non-string model must not crash with 500.
+		for (const raw of ["null", "[]", '"hello"', "123", JSON.stringify({ model: 123, messages: [] })]) {
+			const r = await p.postRaw(raw);
+			expect(r.status).not.toBe(500);
+		}
+
+		// 2) Malformed JSON receiving gzipped upstream error strips content-encoding and decodes cleanly.
+		const rGz = await p.postRaw("{not valid json", { "x-mock-gzip": "1" });
+		expect(rGz.status).toBe(400);
+		expect(rGz.headers.get("content-encoding")).toBeNull();
+		expect(JSON.parse(rGz.text).error.message).toBe("invalid json");
+
+		// 3) Anthropic /v1/messages with client x-api-key must NOT inject Authorization: Bearer.
+		await p.waitNextWindow();
+		const rAnt = await p.post(
+			mkBody("morph-dsv41flash", 20, { max_tokens: 10 }),
+			{ "x-api-key": "client-anthropic-key" },
+			"/v1/messages",
+		);
+		expect(rAnt.status).toBe(200);
+		const lastAnt = await p.mockLog();
+		expect(lastAnt.lastHeaders["x-api-key"]).toBe("client-anthropic-key");
+		expect(lastAnt.lastHeaders["authorization"]).toBeUndefined();
+
+		// 4) stream: true receiving JSON 400 error is logged as stream: false and releases budget.
+		await p.waitNextWindow();
+		const rStreamErr = await p.post(mkBody("morph-dsv41flash", 80, { max_tokens: 50, stream: true }), {
+			"x-mock-stream-format": "json-error",
+			"x-mock-no-morph-headers": "1",
+		});
+		expect(rStreamErr.status).toBe(400);
+		let st = await p.status();
+		expect(st.recent.at(-1).stream).toBe(false);
+		expect(st.dsv4.inputUsed).toBe(0);
+
+		// 5) Unrecognized model passes through without polluting dsv4 ledger or serverSeen.
+		await p.waitNextWindow();
+		expect((await p.post(mkBody("morph-dsv41flash", 25, { max_tokens: 10 }))).status).toBe(200);
+		const rUnknown = await p.post({ model: "morph-v3-fast", messages: [{ role: "user", content: "hi" }] });
+		expect(rUnknown.status).toBe(200);
+		expect(JSON.parse(rUnknown.text).passthrough).toBe(true);
+		st = await p.status();
+		expect(st.dsv4.inputUsed).toBe(25);
+		expect(st.dsv4.serverSeen.inRemaining).toBe(175); // NOT overwritten to 0 by unknown model!
+	}, 20000);
+
+	test("starts cleanly with unwritable LOG_PATH, honors STATE_DIRECTORY, and releases budget on 502 network error", async () => {
+		// 1) Unwritable LOG_PATH must not crash startup + unreachable upstream returns 502 and releases budget.
+		const deadGov = Bun.spawn(["bun", "run", `${HERE}/governor.ts`], {
+			env: {
+				...process.env,
+				MORPH_GOVERNOR_PORT: "8417",
+				MORPH_UPSTREAM: "http://127.0.0.1:1",
+				MORPH_GOVERNOR_LOG: "/dev/null/impossible/requests.jsonl",
+				MORPH_GOVERNOR_DEFAULT_MAX_TOKENS: "50",
+			},
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		try {
+			await waitFor("http://127.0.0.1:8417/__governor/health");
+			const r = await fetch("http://127.0.0.1:8417/v1/chat/completions", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(mkBody("morph-dsv41flash", 100, { max_tokens: 50 })),
+			});
+			expect(r.status).toBe(502);
+			const st = await fetch("http://127.0.0.1:8417/__governor/status").then(x => x.json());
+			expect(st.dsv4.pending).toBe(0);
+			expect(st.dsv4.inputUsed).toBe(0);
+			expect(st.dsv4.outputUsed).toBe(0);
+			// Ungoverned path network error also returns 502 cleanly (not 500).
+			const rModels = await fetch("http://127.0.0.1:8417/v1/models");
+			expect(rModels.status).toBe(502);
+		} finally {
+			deadGov.kill();
+		}
+
+		// 2) STATE_DIRECTORY is used when MORPH_GOVERNOR_LOG is unset.
+		const stateDir = `${HERE}/.test-out/state-dir-check`;
+		rmSync(stateDir, { recursive: true, force: true });
+		const cleanEnv = { ...process.env };
+		delete cleanEnv.MORPH_GOVERNOR_LOG;
+		const stateGov = Bun.spawn(["bun", "run", `${HERE}/governor.ts`], {
+			env: {
+				...cleanEnv,
+				MORPH_GOVERNOR_PORT: "8418",
+				MORPH_UPSTREAM: `http://127.0.0.1:${main.mockPort}`,
+				STATE_DIRECTORY: stateDir,
+			},
+			stdout: "ignore",
+			stderr: "inherit",
+		});
+		try {
+			await waitFor("http://127.0.0.1:8418/__governor/health");
+			const r = await fetch("http://127.0.0.1:8418/v1/chat/completions", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(mkBody("morph-dsv41flash", 10, { max_tokens: 10 })),
+			});
+			expect(r.status).toBe(200);
+			const logText = await Bun.file(`${stateDir}/requests.jsonl`).text();
+			expect(logText.trim().length).toBeGreaterThan(0);
+			expect(JSON.parse(logText.trim()).status).toBe(200);
+		} finally {
+			stateGov.kill();
+		}
+	}, 20000);
 
 	test("passes ungoverned paths through", async () => {
 		const r = await fetch(`http://127.0.0.1:${main.govPort}/v1/models`);
