@@ -6,37 +6,53 @@ each other into the same 429s.
 
 ## Why
 
-Morph throttles per API key on **calendar-minute windows** of uncached input tokens and output
-tokens, publishes the remaining budget in `x-morph-ultra-*` response headers, and answers 429
-with `Retry-After`. Verified against the live API on 2026-12-01:
+Morph enforces two rate-limit layers per API key:
+
+1. **Ultra token buckets (`x-morph-ultra-*`)**: continuous token buckets refilling linearly over
+   60 seconds (`limit / 60` tokens/sec) for **uncached input tokens** and **actual output tokens**,
+   each backed by a 3x burst reserve that refills over 30 minutes. Cached input tokens do not count
+   against Ultra limits, and `max_tokens` is not pre-reserved against `x-morph-ultra-output-remaining`
+   (actual `completion_tokens` are deducted after response headers are sent).
+2. **Outer gateway limiter (`x-ratelimit-*`, 10,000,000 TPM)**: calendar-minute limiter that
+   reserves `prompt_tokens + max_tokens`. A request that carries no output cap reserves the model's
+   full 1,048,576-token context.
+
+Verified against the live API:
 
 ```
-x-morph-ultra-uncached-input-limit: 400000
-x-morph-ultra-uncached-input-remaining: 399965
+x-morph-ultra-uncached-input-limit: 24290
+x-morph-ultra-uncached-input-remaining: 24194
 x-morph-ultra-uncached-input-burst: ready
-x-morph-ultra-uncached-input-burst-remaining: 1200000
-x-morph-ultra-output-limit: 70000
-x-morph-ultra-output-remaining: 67942
-x-ratelimit-reset-requests: 34s
+x-morph-ultra-uncached-input-burst-remaining: 72870
+x-morph-ultra-output-limit: 6162
+x-morph-ultra-output-remaining: 6162
+x-morph-ultra-output-burst: ready
+x-morph-ultra-output-burst-remaining: 18486
+x-ratelimit-limit-tokens: 10000000
+x-ratelimit-remaining-tokens: 9983519
+x-ratelimit-reset-requests: 52s
 ```
 
-omp 19.4.0 parses `retry-after`, `retry-after-ms`, `x-ratelimit-reset-ms` and nothing else; it has
-zero references to `x-morph-ultra`. Billing is `input + max_tokens` per request against the minute,
-with unused `max_tokens` returned when the request finishes inside that minute. A request that
-carries no output cap reserves the model's full 1,048,576-token context.
+omp 19.4.x parses `retry-after`, `retry-after-ms`, `x-ratelimit-reset-ms` and nothing else; it has
+zero references to `x-morph-ultra`.
 
 Ceilings (per key, Ultra plan): Kimi rows 24,290 in / 6,162 out; `morph-dsv41flash*` 400,000 in /
 70,000 out. Each has a 3x burst reserve that refills over 30 minutes.
 
 ## What it does
 
-- One ledger per model family (`kimi`, `dsv4`), keyed to the calendar minute, shared by all clients.
-- A request reserves estimated input + the client's output cap at start. The minute remainder is
-  charged first, then the burst reserve, exactly as Morph does. At settle the estimate is replaced
-  by actual `usage` and the unused cap is refunded if the request finished in the same minute.
+- One ledger per model family (`kimi`, `dsv4`), continuously refilling at `limit / WINDOW_MS`,
+  shared by all clients.
+- Each in-flight request reserves `min(estimate, limit * MORPH_GOVERNOR_RESERVE_FRAC)` (default
+  25% of the per-minute bucket) separately from spent tokens, then settles to actual uncached input
+  and actual output on completion. Capping reservations keeps large prefix-cached prompts (whose
+  raw `chars / 4` can exceed Kimi's 97,160 minute+burst ceiling while actual uncached input is ~1–2k)
+  and `max_tokens: 16384` caps (larger than Kimi's 6,162 output bucket) from failing or deadlocking
+  locally when bursts are refilling.
 - `max_tokens` / `max_completion_tokens` / `max_output_tokens` are all recognised as the cap; one is
-  injected only when the request carries none.
-- Server-reported remaining wins over local arithmetic whenever no other request is in flight.
+  injected only when the request carries none (protecting the outer 10M TPM gateway).
+- Server-reported remaining wins over local arithmetic whenever no other request is in flight,
+  projecting continuous refill forward from header time and applying post-header actual output.
 - Upstream 429s are absorbed: `retry-after` is honoured and the request retried internally. A
   `service_overloaded` 429 backs off only that request; a quota 429 holds the whole family.
 - Response bytes pass through unmodified, SSE included, while `usage` frames are sniffed for settlement.
@@ -64,7 +80,8 @@ Control: `GET /__governor/health`, `GET /__governor/status` (per-family budget, 
 | `MORPH_GOVERNOR_INCLUDE_USAGE` | `0` | set `1` to inject `stream_options.include_usage` on `/v1/chat/completions` streams |
 | `MORPH_GOVERNOR_LIMITS_JSON` | unset | override the published ceilings per family |
 | `MORPH_GOVERNOR_LOG` | `$STATE_DIRECTORY/requests.jsonl` (fallback `$XDG_STATE_HOME/morph-governor` or `$HOME/.local/state/morph-governor`) | one JSON row per request |
-| `MORPH_GOVERNOR_WINDOW_MS` | `60000` | window length, for tests only |
+| `MORPH_GOVERNOR_RESERVE_FRAC` | `0.25` | cap per-request in-flight input/output reservation to this fraction of the base per-minute bucket |
+| `MORPH_GOVERNOR_WINDOW_MS` | `60000` | base bucket refill period, override for tests only |
 
 ## Run
 
@@ -97,23 +114,23 @@ omp: `~/.omp/agent/models.yml`. Hermes profiles: `providers.morph.base_url` in e
 bun test
 ```
 
-Twenty-four cases against `mock.ts`, which reproduces the documented server: minute window, burst
-reserve and refill lock, header publication, unused `max_tokens` refund, quota 429 with
-`Retry-After`, `service_overloaded` 429, and `usage`-bearing SSE (`/v1/chat/completions`,
-`/v1/messages`, `/v1/responses`). Covers cap detection and injection, minute-then-burst admission,
-queueing and settle wakeups, fail-fast local 429 on oversized requests, client aborts, 429
-absorption and hold preservation, post-settle header resync, stream cancellation and integrity,
-passthrough edge cases, startup/state-directory resilience, and JSONL output.
+Twenty-four cases against `mock.ts`, which reproduces the observed server: continuous token-bucket
+refill, burst reserve and refill lock, `x-morph-ultra-*` header publication, post-header actual
+output billing, quota 429 with `Retry-After`, `service_overloaded` 429, and `usage`-bearing SSE
+(`/v1/chat/completions`, `/v1/messages`, `/v1/responses`). Covers cap detection and injection,
+minute-then-burst admission, oversized cached/cold prompts and large `max_tokens` caps while bursts
+are refilling, queueing and settle wakeups, client aborts, 429 absorption and hold preservation,
+post-settle header resync, stream cancellation and integrity, passthrough edge cases,
+startup/state-directory resilience, and JSONL output.
 
 ## Limits
 
-- Input cost is estimated as `chars / 4` from the request body, deliberately overcharging prefixes
-  Morph serves from cache; corrected by response headers and `usage` once the request completes.
-- The published ceilings are a snapshot of the Ultra plan docs. Re-read `param.rs`-style sources
-  (docs.morphllm.com/ultra-plan) before trusting them for billing decisions; override with
+- Input cost is estimated as `chars / 4` from the request body (capped at
+  `MORPH_GOVERNOR_RESERVE_FRAC` of the base per-minute bucket while in flight), then settled from
+  response headers and `usage` once the request completes.
+- The published ceilings are a snapshot of the Ultra plan docs. Re-read
+  `docs.morphllm.com/ultra-plan` before trusting them for billing decisions; override with
   `MORPH_GOVERNOR_LIMITS_JSON` if plans change.
-- Whether Morph prices `max_completion_tokens` against the minute exactly like `max_tokens` is not
-  verified; the governor counts whichever cap the client sent.
 - Capacity overload (`service_overloaded`) is upstream state, not budget. It gets its own bounded
   attempt ladder (3 attempts inside 25 s) so a sustained overload surfaces quickly as 429 and lets
   the client's fallback chain take over.

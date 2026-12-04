@@ -1,8 +1,10 @@
 /**
- * mock morph upstream: enforces calendar-window token budgets the way Morph
- * documents them (minute limit, then 3x-burst reserve, 429 + Retry-After when
- * both are spent), emits x-morph-ultra-* headers, and estimates token cost with
- * the same chars/4 rule as the governor so the two ledgers agree by default.
+ * mock morph upstream: enforces continuous token-bucket Ultra budgets the way
+ * live api.morphllm.com behaves (per-minute base bucket refilling linearly over
+ * WINDOW_MS, 3x burst reserve refilling over REFILL_MS, uncached input billed
+ * before response headers, actual completion_tokens billed post-header rather
+ * than pre-reserving max_tokens, and 429 + Retry-After when a bucket + usable
+ * burst is exhausted).
  * Test-only: driven by control headers, never used in production.
  */
 
@@ -17,12 +19,11 @@ const REFILL_MS = Number(Bun.env.MOCK_REFILL_MS ?? 30_000);
 const EPS = 1e-6;
 
 interface Fam {
-	window: number;
 	inUsed: number;
 	outUsed: number;
 	burstIn: number;
 	burstOut: number;
-	burstLastMs: number;
+	lastMs: number;
 	burstInActive: boolean;
 	burstOutActive: boolean;
 }
@@ -32,12 +33,11 @@ const fams: Record<string, Fam> = {};
 function fam(name: string): Fam {
 	const now = Date.now();
 	fams[name] ??= {
-		window: Math.floor(now / WINDOW_MS),
 		inUsed: 0,
 		outUsed: 0,
 		burstIn: BURST_IN,
 		burstOut: BURST_OUT,
-		burstLastMs: now,
+		lastMs: now,
 		burstInActive: false,
 		burstOutActive: false,
 	};
@@ -46,17 +46,13 @@ function fam(name: string): Fam {
 
 function roll(f: Fam) {
 	const now = Date.now();
-	const w = Math.floor(now / WINDOW_MS);
-	if (f.window !== w) {
-		f.window = w;
-		f.inUsed = 0;
-		f.outUsed = 0;
-	}
-	const elapsed = Math.max(0, now - f.burstLastMs);
+	const elapsed = Math.max(0, now - f.lastMs);
 	if (elapsed > 0) {
+		f.inUsed = Math.max(0, f.inUsed - (IN_PER_MIN / WINDOW_MS) * elapsed);
+		f.outUsed = Math.max(0, f.outUsed - (OUT_PER_MIN / WINDOW_MS) * elapsed);
 		f.burstIn = Math.min(BURST_IN, f.burstIn + (BURST_IN / REFILL_MS) * elapsed);
 		f.burstOut = Math.min(BURST_OUT, f.burstOut + (BURST_OUT / REFILL_MS) * elapsed);
-		f.burstLastMs = now;
+		f.lastMs = now;
 	}
 	if (f.burstIn >= BURST_IN - EPS || f.burstIn <= EPS) f.burstInActive = false;
 	if (f.burstOut >= BURST_OUT - EPS || f.burstOut <= EPS) f.burstOutActive = false;
@@ -272,48 +268,48 @@ Bun.serve({
 		const actualInOverride = req.headers.get("x-mock-actual-in");
 		const uncachedInTok = actualInOverride !== null ? Number(actualInOverride) : Math.max(0, rawInTok - cachedIn);
 		const outTok = Number(body.max_completion_tokens ?? body.max_tokens ?? body.max_output_tokens ?? 0);
+		const actualOutOverride = req.headers.get("x-mock-actual-out");
+		const actualOut = actualOutOverride !== null ? Math.max(0, Number(actualOutOverride)) : Math.min(10, outTok);
 
 		const remIn = Math.max(0, IN_PER_MIN - f.inUsed);
 		const remOut = Math.max(0, OUT_PER_MIN - f.outUsed);
-		const needIn = Math.max(0, uncachedInTok - remIn);
-		const needOut = Math.max(0, outTok - remOut);
 		const inReady = f.burstInActive || (BURST_IN > 0 && f.burstIn >= BURST_IN - EPS);
 		const outReady = f.burstOutActive || (BURST_OUT > 0 && f.burstOut >= BURST_OUT - EPS);
-		const fromBurst = needIn > 0 || needOut > 0;
+		const inAvail = remIn + (inReady ? f.burstIn : 0);
+		const outAvail = remOut + (outReady ? f.burstOut : 0);
 
-		if ((needIn > 0 && (!inReady || needIn > f.burstIn)) || (needOut > 0 && (!outReady || needOut > f.burstOut))) {
+		if (inAvail <= EPS || outAvail <= EPS) {
 			const h = headers(f, req);
-			h.set("retry-after", String(Math.max(1, Math.ceil((WINDOW_MS - (Date.now() % WINDOW_MS)) / 1000))));
+			h.set("retry-after", String(Math.max(1, Math.ceil(WINDOW_MS / 4000))));
 			seen.push({ key, status: 429, inTok: uncachedInTok, outTok, overMinute: true });
 			return Response.json({ error: { type: "rate_limit_error", message: "minute limit" } }, { status: 429, headers: h });
 		}
 
-		f.inUsed += Math.min(uncachedInTok, remIn);
-		f.outUsed += Math.min(outTok, remOut);
-		const minuteOutPaid = Math.min(outTok, remOut);
-		if (needIn > 0) {
-			f.burstIn = Math.max(0, f.burstIn - needIn);
-			f.burstInActive = f.burstIn > EPS;
-		}
-		if (needOut > 0) {
-			f.burstOut = Math.max(0, f.burstOut - needOut);
-			f.burstOutActive = f.burstOut > EPS;
+		const fromBaseIn = Math.min(uncachedInTok, remIn);
+		f.inUsed = Math.min(IN_PER_MIN, f.inUsed + fromBaseIn);
+		const overIn = uncachedInTok - fromBaseIn;
+		let fromBurst = false;
+		if (overIn > 0 && inReady && f.burstIn > EPS) {
+			const drawIn = Math.min(overIn, f.burstIn);
+			f.burstIn = Math.max(0, f.burstIn - drawIn);
+			f.burstInActive = f.burstIn > EPS && f.burstIn < BURST_IN - EPS;
+			fromBurst = drawIn > 0;
 		}
 
-		const billedWin = f.window;
-		const actualOut = Math.min(10, outTok);
-		const refundUnusedOut = () => {
+		// Live Morph publishes x-morph-ultra-output-remaining BEFORE deducting actual completion_tokens
+		// (verified on both streaming and non-streaming responses), and does not pre-reserve max_tokens.
+		const chargeActualOut = () => {
+			if (actualOut <= 0) return;
 			roll(f);
-			const unused = Math.max(0, outTok - actualOut);
-			if (unused <= 0) return;
-			const burstBack = Math.min(unused, needOut);
-			if (burstBack > 0) {
-				f.burstOut = Math.min(BURST_OUT, f.burstOut + burstBack);
+			const rOut = Math.max(0, OUT_PER_MIN - f.outUsed);
+			const fromBaseOut = Math.min(actualOut, rOut);
+			f.outUsed = Math.min(OUT_PER_MIN, f.outUsed + fromBaseOut);
+			const overOut = actualOut - fromBaseOut;
+			const oReady = f.burstOutActive || (BURST_OUT > 0 && f.burstOut >= BURST_OUT - EPS);
+			if (overOut > 0 && oReady && f.burstOut > EPS) {
+				const drawOut = Math.min(overOut, f.burstOut);
+				f.burstOut = Math.max(0, f.burstOut - drawOut);
 				f.burstOutActive = f.burstOut > EPS && f.burstOut < BURST_OUT - EPS;
-			}
-			const minBack = Math.min(unused - burstBack, minuteOutPaid);
-			if (f.window === billedWin && minBack > 0) {
-				f.outUsed = Math.max(0, f.outUsed - minBack);
 			}
 		};
 		seen.push({ key, status: 200, inTok: uncachedInTok, outTok, actualOut, fromBurst });
@@ -333,7 +329,7 @@ Bun.serve({
 								if (timer) clearInterval(timer);
 								controller.enqueue(enc.encode("data: [DONE]\n\n"));
 								controller.close();
-								refundUnusedOut();
+								chargeActualOut();
 								return;
 							}
 							controller.enqueue(
@@ -346,7 +342,7 @@ Bun.serve({
 					cancel() {
 						if (timer) clearInterval(timer);
 						streamCancelCount++;
-						refundUnusedOut();
+						chargeActualOut();
 					},
 				});
 				return new Response(stream, { headers: h });
@@ -463,16 +459,16 @@ Bun.serve({
 						controller.enqueue(enc.encode("data: [DONE]\n\n"));
 						controller.close();
 					} finally {
-						refundUnusedOut();
+						chargeActualOut();
 					}
 				},
 			});
 			return new Response(stream, { headers: h });
 		}
 
-		// Non-streaming finishes before headers are sent, so unused max_tokens is returned first.
-		refundUnusedOut();
+		// Non-streaming headers also reflect pre-completion output remaining on live Morph; charge after capturing headers.
 		const h = headers(f, req);
+		chargeActualOut();
 		const usageObj: Record<string, unknown> = {
 			prompt_tokens: actualInOverride !== null ? uncachedInTok : rawInTok,
 			completion_tokens: actualOut,

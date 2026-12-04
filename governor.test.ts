@@ -129,7 +129,7 @@ async function spawnPair(opts: PairOpts): Promise<Pair> {
 			return { status: r.status, text, ms: Date.now() - t0, headers: r.headers };
 		},
 		waitNextWindow: async () => {
-			await Bun.sleep(opts.windowMs - (Date.now() % opts.windowMs) + 40);
+			await Bun.sleep(opts.windowMs + 60);
 		},
 	};
 }
@@ -244,7 +244,7 @@ describe("morph-governor", () => {
 		expect(st.recent.at(-1).fromBurst).toBe(true);
 	});
 
-	test("waits for the next window when minute and reserve are both spent", async () => {
+	test("waits for continuous refill when base bucket and reserve are both spent", async () => {
 		await waitP.waitNextWindow();
 		const a = await waitP.post(mkBody("morph-kimik31", 190, { max_tokens: 20 }));
 		expect(a.status).toBe(200);
@@ -254,23 +254,99 @@ describe("morph-governor", () => {
 		expect(afterB.recent.at(-1).fromBurst).toBe(true);
 		expect(afterB.kimi.burstInput).toBeLessThan(40);
 		const t0 = Date.now();
+		// inNeed = min(100, 0.25*200) = 50; burstIn has ~10 left, so must wait ~1000ms for base refill (not a full 5000ms window).
 		const c = await waitP.post(mkBody("morph-kimik31", 100, { max_tokens: 20 }));
 		const elapsed = Date.now() - t0;
 		expect(c.status).toBe(200);
 		expect(elapsed).toBeGreaterThan(500);
+		expect(elapsed).toBeLessThan(3500);
 	}, 30000);
 
-	test("refuses a request larger than a whole window of capacity immediately, with Retry-After", async () => {
-		await waitP.waitNextWindow();
-		const r = await waitP.post(mkBody("morph-dsv41flash", 2000, { max_tokens: 20 }));
-		expect(r.status).toBe(429);
-		// Must fail fast instead of stalling for waitP's 5000ms MAX_WAIT_MS.
-		expect(r.ms).toBeLessThan(500);
-		expect(Number(r.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
-		expect(r.text).toContain("local budget wait exceeded");
-		const st = await waitP.status();
-		expect(st.recent.at(-1).note).toBe("local-gate-timeout");
-	}, 20000);
+	test("admits oversized cached prompts and large max_tokens without local 429 or false burst drain", async () => {
+		const iso = await spawnPair({
+			mockPort: 8419,
+			govPort: 8420,
+			windowMs: 6000,
+			inPerMin: 200,
+			outPerMin: 100,
+			burstIn: 260,
+			burstOut: 150,
+			defaultMax: 300, // > outPerMin + burstOut (250), mirroring Kimi max_tokens=16384 vs 6162/min
+			refillMs: 30_000,
+			maxWaitMs: 3000,
+			logPath: `${HERE}/.test-out/requests-kimi-oversize.jsonl`,
+		});
+		try {
+			// 1) Oversized cached prompt (inEst=1200 >> inPerMin+burstIn=460) and injected defaultMax=300 (> 250).
+			const rCached = await iso.post(mkBody("morph-kimik31", 1200), {
+				"x-mock-cached-in": "1180",
+				"x-mock-actual-out": "12",
+			});
+			expect(rCached.status).toBe(200);
+			expect(rCached.ms).toBeLessThan(500);
+			const last = await iso.mockLog();
+			expect(last.lastBody.max_tokens).toBe(300);
+			let st = await iso.status();
+			expect(st.recent.at(-1).inActual).toBe(20);
+			expect(st.recent.at(-1).outActual).toBe(12);
+			expect(st.recent.at(-1).fromBurst).toBe(false);
+			expect(st.kimi.burstInput).toBe(260);
+			expect(st.kimi.burstInputActive).toBe(false);
+			expect(st.kimi.burstOutput).toBe(150);
+			expect(st.kimi.burstOutputActive).toBe(false);
+			// Post-header output deduction synced from pre-completion server header.
+			expect(st.kimi.outputUsed).toBeGreaterThanOrEqual(8);
+			expect(st.kimi.outputUsed).toBeLessThanOrEqual(12);
+
+			// 2) Oversized cold prompt (inEst=1200 uncached) is still forwarded upstream instead of 0ms local 429.
+			const rCold = await iso.post(mkBody("morph-kimik31", 1200, { max_tokens: 300 }), {
+				"x-mock-actual-out": "260", // exhausts outPerMin (100) + burstOut (150) -> burstOut refilling!
+			});
+			expect(rCold.status).toBe(200);
+			st = await iso.status();
+			expect(st.kimi.burstInputActive).toBe(false);
+			expect(st.kimi.burstInput).toBeLessThan(50); // refilling
+			expect(st.kimi.burstOutputActive).toBe(false);
+			expect(st.kimi.burstOutput).toBeLessThan(50); // refilling
+
+			// 3) While BOTH burstIn and burstOut are "refilling", a large cached prompt + injected max_tokens=300
+			//    must wait only for ~25% base refill (~1500ms), NOT stall for MAX_WAIT_MS or 429.
+			const t0 = Date.now();
+			const rWhileRefill = await iso.post(mkBody("morph-kimik31", 1000), {
+				"x-mock-cached-in": "985",
+				"x-mock-actual-out": "10",
+			});
+			const waitElapsed = Date.now() - t0;
+			expect(rWhileRefill.status).toBe(200);
+			expect(waitElapsed).toBeGreaterThan(800);
+			expect(waitElapsed).toBeLessThan(2800);
+
+			// 4) Immediate follow-up after right-at-threshold admission waits only for the small token deficit
+			//    (10 output tokens / (100 / 6000ms) = 600ms), NOT a full 6000ms window or MAX_WAIT_MS.
+			const rNext = await iso.post(mkBody("morph-kimik31", 1000), {
+				"x-mock-cached-in": "990",
+				"x-mock-actual-out": "8",
+			});
+			expect(rNext.status).toBe(200);
+			expect(rNext.ms).toBeGreaterThan(400);
+			expect(rNext.ms).toBeLessThan(1500);
+
+			// 5) Once base has modest headroom (>25% + turn cost) while bursts are still refilling,
+			//    cached oversized prompts run immediately without queueing.
+			await Bun.sleep(1000);
+			const rWarm = await iso.post(mkBody("morph-kimik31", 1000), {
+				"x-mock-cached-in": "990",
+				"x-mock-actual-out": "8",
+			});
+			expect(rWarm.status).toBe(200);
+			expect(rWarm.ms).toBeLessThan(300);
+			const stWarm = await iso.status();
+			expect(stWarm.kimi.burstInputActive).toBe(false);
+			expect(stWarm.kimi.burstInput).toBeLessThan(200); // still refilling!
+		} finally {
+			iso.kill();
+		}
+	}, 30000);
 
 	test("absorbs an upstream quota 429: honors Retry-After, sets hold, and records codes", async () => {
 		await p.waitNextWindow();
@@ -333,14 +409,15 @@ describe("morph-governor", () => {
 		const st = await p.status();
 		expect(st.dsv4.pending).toBe(0);
 		expect(st.dsv4.serverSeen.inRemaining).toBe(70);
-		expect(st.dsv4.inputUsed).toBe(130);
+		expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(120);
+		expect(st.dsv4.inputUsed).toBeLessThanOrEqual(130);
 	});
 
-	test("does not wipe sibling burst reservation when concurrent request receives headers", async () => {
+	test("does not wipe sibling in-flight reservation when concurrent request receives headers", async () => {
 		const iso = await spawnPair({
 			mockPort: 8405,
 			govPort: 8406,
-			windowMs: 5000,
+			windowMs: 10_000,
 			inPerMin: 200,
 			outPerMin: 150,
 			burstIn: 400,
@@ -348,22 +425,22 @@ describe("morph-governor", () => {
 			logPath: `${HERE}/.test-out/requests-conc.jsonl`,
 		});
 		try {
-			await iso.waitNextWindow();
-			// Fill minute bucket first.
+			// Fill base bucket first.
 			expect((await iso.post(mkBody("morph-dsv41flash", 200, { max_tokens: 10 }))).status).toBe(200);
-			// Request A finishes quickly (draws 100 burst); Request B is delayed (draws 150 burst).
+			// Request B is delayed (actual 150 burst); Request A finishes quickly (actual 100 burst).
 			const reqB = iso.post(mkBody("morph-dsv41flash", 150, { max_tokens: 10 }), { "x-mock-delay-ms": "400" });
 			await Bun.sleep(40);
 			const reqA = await iso.post(mkBody("morph-dsv41flash", 100, { max_tokens: 10 }));
 			expect(reqA.status).toBe(200);
-			// While B is still in flight (pending === 1), B's 150 burst reservation must NOT be wiped to A's 300 remaining.
+			// While B is still in flight (pending === 1), B's reservation must stay intact and server sync must defer.
 			const mid = await iso.status();
 			expect(mid.dsv4.pending).toBe(1);
-			expect(mid.dsv4.burstInput).toBeLessThanOrEqual(160);
+			expect(mid.dsv4.inputReserved).toBe(50);
 			expect((await reqB).status).toBe(200);
 			const end = await iso.status();
 			expect(end.dsv4.pending).toBe(0);
-			expect(end.dsv4.burstInput).toBeLessThanOrEqual(160);
+			expect(end.dsv4.inputReserved).toBe(0);
+			expect(end.dsv4.burstInput).toBeLessThanOrEqual(170);
 		} finally {
 			iso.kill();
 		}
@@ -373,32 +450,34 @@ describe("morph-governor", () => {
 		const iso = await spawnPair({
 			mockPort: 8407,
 			govPort: 8408,
-			windowMs: 3000,
+			windowMs: 15_000,
 			inPerMin: 200,
 			outPerMin: 150,
 			burstIn: 200,
 			burstOut: 200,
 			refillMs: 10_000,
-			maxWaitMs: 600,
+			maxWaitMs: 300,
 			logPath: `${HERE}/.test-out/requests-burst.jsonl`,
 		});
 		try {
-			await iso.waitNextWindow();
-			// Exhaust full minute (200) + full burst (200) -> burstIn hits 0, burstInputActive must clear.
+			// Exhaust full base bucket (200) + full burst (200) -> burstIn hits 0, burstInputActive must clear.
 			expect((await iso.post(mkBody("morph-dsv41flash", 200, { max_tokens: 10 }))).status).toBe(200);
 			expect((await iso.post(mkBody("morph-dsv41flash", 200, { max_tokens: 10 }))).status).toBe(200);
-			// Wait 600ms so burst refills partially (~12 tokens) without filling.
-			await Bun.sleep(600);
+			// Wait 300ms: burst refills ~6 tokens (refilling, not usable) while base only refills ~4 tokens.
+			await Bun.sleep(300);
 			const stRefill = await iso.status();
-			expect(stRefill.dsv4.burstInput).toBeGreaterThan(5);
+			expect(stRefill.dsv4.burstInput).toBeGreaterThan(3);
 			expect(stRefill.dsv4.burstInput).toBeLessThan(180);
 			expect(stRefill.dsv4.burstInputActive).toBe(false);
-			// Attempting a 10-token request in the spent minute must NOT draw from the refilling reserve.
-			const blocked = await iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }));
+			// A 30-token request needs 30 from base (takes ~2.25s > maxWaitMs 300ms) and must NOT draw from refilling burst.
+			const blocked = await iso.post(mkBody("morph-dsv41flash", 30, { max_tokens: 10 }));
 			expect(blocked.status).toBe(429);
+			expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+			expect(blocked.text).toContain("local budget wait exceeded");
+			expect((await iso.status()).recent.at(-1).note).toBe("local-gate-timeout");
 
 			// Server burst state header sync: "active" enables partial burst, "refilling" disables it.
-			await iso.waitNextWindow();
+			await Bun.sleep(1000); // >13 base tokens refilled, enough for a 10-token request
 			expect(
 				(
 					await iso.post(mkBody("morph-dsv41flash", 10, { max_tokens: 10 }), {
@@ -430,15 +509,17 @@ describe("morph-governor", () => {
 		const before = await p.status();
 		expect(before.dsv4.serverSeen.inRemaining).toBe(180);
 
-		// Headerless 502 must release its reservation (150 in / 100 out) and keep previous serverSeen intact.
+		// Headerless 502 must release its reservation and keep previous serverSeen intact.
 		const errRes = await p.post(mkBody("morph-dsv41flash", 150, { max_tokens: 100 }), {
 			"x-mock-status": "502",
 			"x-mock-no-morph-headers": "1",
 		});
 		expect(errRes.status).toBe(502);
 		const after = await p.status();
-		expect(after.dsv4.inputUsed).toBe(20);
-		expect(after.dsv4.outputUsed).toBe(10);
+		expect(after.dsv4.inputUsed).toBeLessThanOrEqual(20);
+		expect(after.dsv4.inputReserved).toBe(0);
+		expect(after.dsv4.outputUsed).toBeLessThanOrEqual(10);
+		expect(after.dsv4.outputReserved).toBe(0);
 		expect(after.dsv4.serverSeen.inRemaining).toBe(180);
 	});
 
@@ -453,7 +534,8 @@ describe("morph-governor", () => {
 		expect(rChat.status).toBe(200);
 		let st = await p.status();
 		expect(st.recent.at(-1).inActual).toBe(20);
-		expect(st.dsv4.inputUsed).toBe(20);
+		expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(15);
+		expect(st.dsv4.inputUsed).toBeLessThanOrEqual(20);
 
 		// 2) Anthropic /v1/messages SSE (message_start message.usage + message_delta usage).
 		await p.waitNextWindow();
@@ -471,8 +553,10 @@ describe("morph-governor", () => {
 		// uncached (20) + cache_creation_input_tokens (5) = 25; output = 10.
 		expect(st.recent.at(-1).inActual).toBe(25);
 		expect(st.recent.at(-1).outActual).toBe(10);
-		expect(st.dsv4.inputUsed).toBe(25);
-		expect(st.dsv4.outputUsed).toBe(10);
+		expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(20);
+		expect(st.dsv4.inputUsed).toBeLessThanOrEqual(25);
+		expect(st.dsv4.outputUsed).toBeGreaterThanOrEqual(7);
+		expect(st.dsv4.outputUsed).toBeLessThanOrEqual(10);
 
 		// 3) OpenAI /v1/responses SSE (response.completed response.usage).
 		await p.waitNextWindow();
@@ -489,8 +573,10 @@ describe("morph-governor", () => {
 		st = await p.status();
 		expect(st.recent.at(-1).inActual).toBe(15);
 		expect(st.recent.at(-1).outActual).toBe(10);
-		expect(st.dsv4.inputUsed).toBe(15);
-		expect(st.dsv4.outputUsed).toBe(10);
+		expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(10);
+		expect(st.dsv4.inputUsed).toBeLessThanOrEqual(15);
+		expect(st.dsv4.outputUsed).toBeGreaterThanOrEqual(7);
+		expect(st.dsv4.outputUsed).toBeLessThanOrEqual(10);
 	}, 20000);
 
 	test("streams SSE bytes intact, handles >64KB frames, unterminated final lines, and usage-free resync", async () => {
@@ -506,7 +592,8 @@ describe("morph-governor", () => {
 		let st = await p.status();
 		expect(st.recent.at(-1).stream).toBe(true);
 		expect(st.recent.at(-1).outActual).toBe(10);
-		expect(st.dsv4.outputUsed).toBe(10);
+		expect(st.dsv4.outputUsed).toBeGreaterThanOrEqual(7);
+		expect(st.dsv4.outputUsed).toBeLessThanOrEqual(10);
 
 		// >64KB SSE frame (100KB) must still extract usage without truncation.
 		await p.waitNextWindow();
@@ -540,7 +627,8 @@ describe("morph-governor", () => {
 		expect(rNoUsage.status).toBe(200);
 		st = await p.status();
 		expect(st.recent.at(-1).inActual).toBeUndefined();
-		expect(st.dsv4.inputUsed).toBe(10);
+		expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(7);
+		expect(st.dsv4.inputUsed).toBeLessThanOrEqual(10);
 	}, 20000);
 
 	test("cancels upstream stream and settles when client disconnects mid-stream", async () => {
@@ -627,11 +715,11 @@ describe("morph-governor", () => {
 		}
 	}, 25000);
 
-	test("settle() accounts for underestimated input, refunds burst first on cached split, and charges cross-window retries", async () => {
+	test("settle() accounts for underestimated input, avoids false burst drain on cached hits, and charges retried requests", async () => {
 		const iso = await spawnPair({
 			mockPort: 8411,
 			govPort: 8412,
-			windowMs: 1500,
+			windowMs: 10_000,
 			inPerMin: 200,
 			outPerMin: 150,
 			burstIn: 400,
@@ -640,7 +728,6 @@ describe("morph-governor", () => {
 		});
 		try {
 			// 1) Underestimated input (inEst=50, actualIn=140) must NOT be capped at 50.
-			await iso.waitNextWindow();
 			expect(
 				(
 					await iso.post(mkBody("morph-dsv41flash", 50, { max_tokens: 10 }), {
@@ -650,14 +737,10 @@ describe("morph-governor", () => {
 				).status,
 			).toBe(200);
 			let st = await iso.status();
-			expect(st.dsv4.inputUsed).toBe(140);
+			expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(135);
+			expect(st.dsv4.inputUsed).toBeLessThanOrEqual(140);
 
-			// 2) Split minute+burst whose cached actual fits in minute refunds burst completely.
-			await iso.waitNextWindow();
-			expect(
-				(await iso.post(mkBody("morph-dsv41flash", 150, { max_tokens: 10 }), { "x-mock-no-morph-headers": "1" })).status,
-			).toBe(200);
-			// Next request estimates 150 (splits 50 minute + 100 burst), but cached actual is 40 <= 50.
+			// 2) Cached follow-up whose raw inEst exceeds remaining base bucket does NOT drain burst.
 			expect(
 				(
 					await iso.post(mkBody("morph-dsv41flash", 150, { max_tokens: 10 }), {
@@ -667,42 +750,60 @@ describe("morph-governor", () => {
 				).status,
 			).toBe(200);
 			st = await iso.status();
-			expect(st.dsv4.inputUsed).toBe(190);
+			expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(170);
+			expect(st.dsv4.inputUsed).toBeLessThanOrEqual(185);
 			expect(st.dsv4.burstInput).toBe(400);
 			expect(st.dsv4.burstInputActive).toBe(false);
 
-			// 3) Cross-window 429 retry charges the new window where upstream accepted it.
+			// 3) 429 retry charges actuals when upstream accepts the retry.
 			await iso.waitNextWindow();
-			const w1 = (await iso.status()).dsv4.window;
-			const rCross = await iso.post(mkBody("morph-dsv41flash", 40, { max_tokens: 10 }), {
+			const rRetry = await iso.post(mkBody("morph-dsv41flash", 40, { max_tokens: 10 }), {
 				"x-mock-429": "cross-win",
-				"x-mock-retry-after": "2",
+				"x-mock-retry-after": "1",
 				"x-mock-no-morph-headers": "1",
 			});
-			expect(rCross.status).toBe(200);
+			expect(rRetry.status).toBe(200);
 			st = await iso.status();
-			expect(st.dsv4.window).toBeGreaterThan(w1);
-			expect(st.dsv4.inputUsed).toBe(40);
+			expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(35);
+			expect(st.dsv4.inputUsed).toBeLessThanOrEqual(40);
 		} finally {
 			iso.kill();
 		}
 	}, 25000);
 
 	test("wakes queued waiter immediately on settle(), respects holdUntil deadline, and caps base64 image estimates", async () => {
-		// 1) Wakeup on settle(): A reserves all output (150 + 200 = 350), finishes in 250ms using 10 -> B wakes quickly.
-		await waitP.waitNextWindow();
-		const reqA = waitP.post(mkBody("morph-dsv41flash", 20, { max_tokens: 350 }), { "x-mock-delay-ms": "250" });
-		await Bun.sleep(40);
-		const tB = Date.now();
-		const reqB = waitP.post(mkBody("morph-dsv41flash", 20, { max_tokens: 100 }));
-		const [resA, resB] = await Promise.all([reqA, reqB]);
-		const elapsedB = Date.now() - tB;
-		expect(resA.status).toBe(200);
-		expect(resB.status).toBe(200);
-		// Must wake after ~250ms settle, not wait ~5000ms for the next window.
-		expect(elapsedB).toBeLessThan(1500);
-		const stWait = await waitP.status();
-		expect(stWait.recent.at(-1).waitMs).toBeGreaterThan(100);
+		// 1) Wakeup on settle(): exhaust burstIn=0, then 4 delayed requests hold 100% of base input (4*50=200);
+		//    5th request queues and must wake when the delayed requests settle (~250ms), not wait 5000ms.
+		const wakeIso = await spawnPair({
+			mockPort: 8421,
+			govPort: 8422,
+			windowMs: 10_000,
+			inPerMin: 200,
+			outPerMin: 150,
+			burstIn: 0,
+			burstOut: 0,
+			logPath: `${HERE}/.test-out/requests-wake.jsonl`,
+		});
+		try {
+			const holders = Array.from({ length: 4 }, () =>
+				wakeIso.post(mkBody("morph-dsv41flash", 50, { max_tokens: 10 }), {
+					"x-mock-delay-ms": "250",
+					"x-mock-cached-in": "45",
+				}),
+			);
+			await Bun.sleep(40);
+			const tB = Date.now();
+			const reqB = wakeIso.post(mkBody("morph-dsv41flash", 50, { max_tokens: 10 }));
+			const results = await Promise.all([...holders, reqB]);
+			const elapsedB = Date.now() - tB;
+			for (const r of results) expect(r.status).toBe(200);
+			expect(elapsedB).toBeGreaterThan(150);
+			expect(elapsedB).toBeLessThan(1500);
+			const stWake = await wakeIso.status();
+			expect(stWake.recent.at(-1).waitMs).toBeGreaterThan(100);
+		} finally {
+			wakeIso.kill();
+		}
 
 		// 2) holdUntil respects MAX_WAIT_MS deadline (700ms on bigP) instead of waiting 5s.
 		await bigP.waitNextWindow();
@@ -800,7 +901,8 @@ describe("morph-governor", () => {
 			});
 			expect(rEmpty.status).toBe(200);
 			const stEmpty = await iso.status();
-			expect(stEmpty.dsv4.inputUsed).toBe(30); // NOT 200 (lim - 0)!
+			expect(stEmpty.dsv4.inputUsed).toBeGreaterThanOrEqual(25); // NOT 200 (lim - 0)!
+			expect(stEmpty.dsv4.inputUsed).toBeLessThanOrEqual(30);
 			expect(stEmpty.dsv4.serverSeen.inRemaining).toBeUndefined();
 		} finally {
 			iso.kill();
@@ -851,7 +953,8 @@ describe("morph-governor", () => {
 		expect(rUnknown.status).toBe(200);
 		expect(JSON.parse(rUnknown.text).passthrough).toBe(true);
 		st = await p.status();
-		expect(st.dsv4.inputUsed).toBe(25);
+		expect(st.dsv4.inputUsed).toBeGreaterThanOrEqual(15);
+		expect(st.dsv4.inputUsed).toBeLessThanOrEqual(25);
 		expect(st.dsv4.serverSeen.inRemaining).toBe(175); // NOT overwritten to 0 by unknown model!
 	}, 20000);
 
