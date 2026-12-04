@@ -1,21 +1,25 @@
 /**
  * morph-governor: a local, single-hop HTTP governor in front of api.morphllm.com.
  *
- * Why: Morph throttles per API key on calendar-minute windows of uncached input
- * tokens and output tokens, publishes the remaining budget in `x-morph-ultra-*`
- * response headers, and answers 429 with `Retry-After`. No client on this host
- * reads those headers, and every agent shares one key, so per-process retry
- * across omp / hermes / commander / redline stampedes the shared minute.
+ * Why: Morph throttles per API key on continuous token buckets of uncached input
+ * tokens and actual output tokens (plus 3x burst reserves refilling over 30m),
+ * publishes the remaining budget in `x-morph-ultra-*` response headers, and
+ * answers 429 with `Retry-After`. No client on this host reads those headers,
+ * and every agent shares one key, so per-process retry across omp / hermes /
+ * commander / redline stampedes the shared budget.
  *
  * Invariants:
- *  - one ledger per model family, keyed to the calendar minute, shared by all clients;
- *  - a request reserves estimated input + max_tokens at start and is corrected to
- *    actual usage at settle (Morph bills the same way: input + max_tokens, unused
- *    max_tokens returned when the request finishes inside that minute);
- *  - max_tokens is always present: absent, Morph reserves the model's full
- *    1,048,576-token context against the minute (only ~95 such requests fit);
+ *  - one ledger per model family, continuously refilling at limit / WINDOW_MS,
+ *    shared by all clients;
+ *  - in-flight reservations are capped to a fraction of the per-minute bucket so
+ *    large cached prompts (whose raw chars/4 exceeds the minute+burst ceiling)
+ *    and large max_tokens caps (which Morph's outer 10M TPM gateway checks, not
+ *    the Ultra output bucket) are never rejected or deadlocked locally;
+ *  - max_tokens is always present: absent, Morph's outer gateway reserves the
+ *    model's full 1,048,576-token context;
  *  - server-reported remaining (x-morph-ultra-*) is authoritative over local
- *    arithmetic whenever no other request is in flight;
+ *    arithmetic whenever no other request is in flight (with actual output
+ *    applied after headers, since Morph deducts completion_tokens post-header);
  *  - an upstream 429 sets a family hold (quota) or backs off per-request (overload)
  *    and is retried internally;
  *  - response bytes are passed through unmodified, SSE included.
@@ -88,6 +92,12 @@ const LIMITS: Record<Family, Limits> = (() => {
 })();
 
 const WINDOW_MS = Math.max(1, envNum("MORPH_GOVERNOR_WINDOW_MS", 60_000));
+// Cap per-request in-flight reservation to a fraction of the base per-minute bucket.
+// Morph Ultra bills only *uncached* input and *actual* completion tokens (not raw
+// prompt chars/4 or max_tokens), and admits single requests whenever remaining > 0.
+// Capping reservations prevents large cached agent prompts (e.g. 120k total / 1.5k
+// uncached) and 16k max_tokens caps from deadlocking Kimi's 24,290/6,162 buckets.
+const RESERVE_FRAC = Math.min(1, Math.max(0.01, envNum("MORPH_GOVERNOR_RESERVE_FRAC", 0.25)));
 
 function familyOf(model: string): Family | null {
 	const m = model.toLowerCase();
@@ -101,20 +111,13 @@ function familyOf(model: string): Family | null {
 
 interface Reservation {
 	family: Family;
-	inTok: number;
+	inReserved: number;
 	outReserved: number;
-	/** Split between the per-minute bucket and the burst reserve. */
-	minuteIn: number;
-	burstIn: number;
-	minuteOut: number;
-	burstOut: number;
-	window: number;
 	settled: boolean;
 	fromBurst: boolean;
 }
 
 interface ServerSnapshot {
-	window: number;
 	atMs: number;
 	inRemaining?: number;
 	outRemaining?: number;
@@ -125,50 +128,45 @@ interface ServerSnapshot {
 }
 
 interface FamilyState {
-	window: number;
 	inUsed: number;
 	outUsed: number;
+	inReserved: number;
+	outReserved: number;
 	pending: number;
+	lastMs: number;
 	burstIn: number;
 	burstOut: number;
-	burstLastMs: number;
 	burstInActive: boolean;
 	burstOutActive: boolean;
 	holdUntil: number;
 	serverSeen: { inRemaining?: number; outRemaining?: number; burstState?: string; burstOutState?: string } | null;
 }
 
-function currentWindow(now = Date.now()): number {
-	return Math.floor(now / WINDOW_MS);
-}
-
-function msToNextWindow(now = Date.now()): number {
-	return WINDOW_MS - (now % WINDOW_MS);
-}
-
 const initNow = Date.now();
 const state: Record<Family, FamilyState> = {
 	kimi: {
-		window: currentWindow(initNow),
 		inUsed: 0,
 		outUsed: 0,
+		inReserved: 0,
+		outReserved: 0,
 		pending: 0,
+		lastMs: initNow,
 		burstIn: LIMITS.kimi.burstIn,
 		burstOut: LIMITS.kimi.burstOut,
-		burstLastMs: initNow,
 		burstInActive: false,
 		burstOutActive: false,
 		holdUntil: 0,
 		serverSeen: null,
 	},
 	dsv4: {
-		window: currentWindow(initNow),
 		inUsed: 0,
 		outUsed: 0,
+		inReserved: 0,
+		outReserved: 0,
 		pending: 0,
+		lastMs: initNow,
 		burstIn: LIMITS.dsv4.burstIn,
 		burstOut: LIMITS.dsv4.burstOut,
-		burstLastMs: initNow,
 		burstInActive: false,
 		burstOutActive: false,
 		holdUntil: 0,
@@ -219,21 +217,17 @@ function sleep(ms: number, signal?: AbortSignal, wakeSet?: Set<() => void>): Pro
 
 const EPS = 1e-6;
 
-/** Roll the calendar minute and refill the burst reserve at its linear rate. */
+/** Refill the base token buckets (limit / WINDOW_MS) and burst reserves (burst / refillMs). */
 function roll(fam: Family, now = Date.now()): FamilyState {
 	const st = state[fam];
 	const lim = LIMITS[fam];
-	const win = currentWindow(now);
-	if (st.window !== win) {
-		st.window = win;
-		st.inUsed = 0;
-		st.outUsed = 0;
-	}
-	const elapsed = Math.max(0, now - st.burstLastMs);
+	const elapsed = Math.max(0, now - st.lastMs);
 	if (elapsed > 0) {
+		st.inUsed = Math.max(0, st.inUsed - (lim.inPerMin / WINDOW_MS) * elapsed);
+		st.outUsed = Math.max(0, st.outUsed - (lim.outPerMin / WINDOW_MS) * elapsed);
 		st.burstIn = Math.min(lim.burstIn, st.burstIn + (lim.burstIn / lim.refillMs) * elapsed);
 		st.burstOut = Math.min(lim.burstOut, st.burstOut + (lim.burstOut / lim.refillMs) * elapsed);
-		st.burstLastMs = now;
+		st.lastMs = now;
 	}
 	if (st.burstIn >= lim.burstIn - EPS || st.burstIn <= EPS) st.burstInActive = false;
 	if (st.burstOut >= lim.burstOut - EPS || st.burstOut <= EPS) st.burstOutActive = false;
@@ -297,59 +291,86 @@ function estimateInputTokens(body: any): number {
 
 // ---------------------------------------------------------------- gate
 
-async function acquire(fam: Family, inTok: number, outRes: number, signal?: AbortSignal): Promise<Reservation> {
+function reserveAmount(est: number, limitPerMin: number): number {
+	const cap = Math.max(1, Math.floor(limitPerMin * RESERVE_FRAC));
+	return Math.max(1, Math.min(est, cap));
+}
+
+function msUntilBudget(st: FamilyState, lim: Limits, inNeed: number, outNeed: number): number {
+	const cap = burstCapacity(st, lim);
+	const availIn = Math.max(0, lim.inPerMin - st.inUsed) + cap.in - st.inReserved;
+	const availOut = Math.max(0, lim.outPerMin - st.outUsed) + cap.out - st.outReserved;
+	let waitIn = 0;
+	if (inNeed > availIn) {
+		const deficit = inNeed - availIn;
+		const rateIn = lim.inPerMin / WINDOW_MS;
+		waitIn = rateIn > 0 ? Math.ceil(deficit / rateIn) : WINDOW_MS;
+		if (cap.in === 0 && lim.burstIn > 0) {
+			const msToBurst = Math.ceil(Math.max(0, lim.burstIn - st.burstIn) / (lim.burstIn / lim.refillMs));
+			if (msToBurst < waitIn) waitIn = msToBurst;
+		}
+	}
+	let waitOut = 0;
+	if (outNeed > availOut) {
+		const deficit = outNeed - availOut;
+		const rateOut = lim.outPerMin / WINDOW_MS;
+		waitOut = rateOut > 0 ? Math.ceil(deficit / rateOut) : WINDOW_MS;
+		if (cap.out === 0 && lim.burstOut > 0) {
+			const msToBurst = Math.ceil(Math.max(0, lim.burstOut - st.burstOut) / (lim.burstOut / lim.refillMs));
+			if (msToBurst < waitOut) waitOut = msToBurst;
+		}
+	}
+	return Math.max(25, Math.min(WINDOW_MS, Math.max(waitIn, waitOut) + 25));
+}
+
+async function acquire(fam: Family, inEst: number, maxTok: number, signal?: AbortSignal): Promise<Reservation> {
 	const lim = LIMITS[fam];
 	if (signal?.aborted) throw abortError(signal);
-	// A request exceeding a full minute plus full burst reserve can never fit.
-	if (inTok > lim.inPerMin + lim.burstIn || outRes > lim.outPerMin + lim.burstOut) {
-		throw Object.assign(new Error("governor wait deadline exceeded"), { status: 429 });
-	}
+	const inNeed = reserveAmount(inEst, lim.inPerMin);
+	const outNeed = reserveAmount(maxTok, lim.outPerMin);
 	const deadline = Date.now() + MAX_WAIT_MS;
 	for (;;) {
 		if (signal?.aborted) throw abortError(signal);
 		const now = Date.now();
 		const st = roll(fam, now);
 		if (st.holdUntil > now) {
-			if (now >= deadline) throw Object.assign(new Error("governor wait deadline exceeded"), { status: 429 });
-			await sleep(Math.min(st.holdUntil - now, msToNextWindow(now) + 25, deadline - now), signal);
+			if (now >= deadline) {
+				throw Object.assign(new Error("governor wait deadline exceeded"), {
+					status: 429,
+					retryAfterMs: Math.max(1000, st.holdUntil - now),
+				});
+			}
+			await sleep(Math.min(st.holdUntil - now, WINDOW_MS, deadline - now), signal);
 			continue;
 		}
-		// A request may draw on the minute remainder and then the reserve,
-		// exactly as Morph does; the minute part is charged first.
-		const remIn = Math.max(0, lim.inPerMin - st.inUsed);
-		const remOut = Math.max(0, lim.outPerMin - st.outUsed);
+		const baseRemIn = Math.max(0, lim.inPerMin - st.inUsed);
+		const baseRemOut = Math.max(0, lim.outPerMin - st.outUsed);
 		const cap = burstCapacity(st, lim);
-		if (inTok <= remIn + cap.in && outRes <= remOut + cap.out) {
-			const minuteIn = Math.min(inTok, remIn);
-			const burstInTok = inTok - minuteIn;
-			const minuteOut = Math.min(outRes, remOut);
-			const burstOutTok = outRes - minuteOut;
-			st.inUsed += minuteIn;
-			st.outUsed += minuteOut;
-			if (burstInTok > 0) {
-				st.burstIn = Math.max(0, st.burstIn - burstInTok);
-				st.burstInActive = st.burstIn > EPS;
-			}
-			if (burstOutTok > 0) {
-				st.burstOut = Math.max(0, st.burstOut - burstOutTok);
-				st.burstOutActive = st.burstOut > EPS;
-			}
+		const availIn = baseRemIn + cap.in - st.inReserved;
+		const availOut = baseRemOut + cap.out - st.outReserved;
+		if (inNeed <= availIn && outNeed <= availOut) {
+			const fromBurst =
+				inNeed > Math.max(0, baseRemIn - st.inReserved) ||
+				outNeed > Math.max(0, baseRemOut - st.outReserved);
+			st.inReserved += inNeed;
+			st.outReserved += outNeed;
 			st.pending++;
 			return {
 				family: fam,
-				inTok,
-				outReserved: outRes,
-				minuteIn,
-				burstIn: burstInTok,
-				minuteOut,
-				burstOut: burstOutTok,
-				window: st.window,
+				inReserved: inNeed,
+				outReserved: outNeed,
 				settled: false,
-				fromBurst: burstInTok > 0 || burstOutTok > 0,
+				fromBurst,
 			};
 		}
-		if (now >= deadline) throw Object.assign(new Error("governor wait deadline exceeded"), { status: 429 });
-		await sleep(Math.min(msToNextWindow(now) + 25, deadline - now), signal, waiters[fam]);
+		const waitMs = msUntilBudget(st, lim, inNeed, outNeed);
+		if (now >= deadline) {
+			throw Object.assign(new Error("governor wait deadline exceeded"), {
+				status: 429,
+				retryAfterMs: Math.max(1000, waitMs),
+			});
+		}
+		await sleep(Math.min(waitMs, deadline - now), signal, waiters[fam]);
 	}
 }
 
@@ -357,105 +378,61 @@ function chargeAxis(
 	actual: number,
 	limitPerMin: number,
 	burstLimit: number,
-	reservedMinute: number,
-	sameBilledWindow: boolean,
 	used: number,
 	burst: number,
 	burstActive: boolean,
-): { used: number; burst: number; burstActive: boolean } {
-	if (actual <= 0) return { used, burst, burstActive };
-	if (sameBilledWindow) {
-		const rem = Math.max(0, limitPerMin - used);
-		const fromMin = Math.min(actual, rem);
-		used += fromMin;
-		const over = actual - fromMin;
-		if (over > 0) {
-			const canBurst = burstActive || (burstLimit > 0 && burst >= burstLimit - EPS);
-			if (canBurst && burst > 0) {
-				const fromBurst = Math.min(over, burst);
-				burst = Math.max(0, burst - fromBurst);
-				burstActive = burst > EPS && burst < burstLimit - EPS;
-				used += over - fromBurst;
-			} else {
-				used += over;
-			}
+): { used: number; burst: number; burstActive: boolean; usedBurst: boolean } {
+	if (actual <= 0) return { used, burst, burstActive, usedBurst: false };
+	const rem = Math.max(0, limitPerMin - used);
+	const fromBase = Math.min(actual, rem);
+	used += fromBase;
+	const over = actual - fromBase;
+	let usedBurst = false;
+	if (over > 0) {
+		const canBurst = burstActive || (burstLimit > 0 && burst >= burstLimit - EPS);
+		if (canBurst && burst > 0) {
+			const fromBurst = Math.min(over, burst);
+			burst = Math.max(0, burst - fromBurst);
+			burstActive = burst > EPS && burst < burstLimit - EPS;
+			usedBurst = fromBurst > 0;
 		}
-		return { used, burst, burstActive };
 	}
-	// Billed window already rolled away: only retain burst tokens actually drawn.
-	const burstActual = Math.max(0, actual - reservedMinute);
-	if (burstActual > 0 && burst > 0) {
-		const fromBurst = Math.min(burstActual, burst);
-		burst = Math.max(0, burst - fromBurst);
-		burstActive = burst > EPS && burst < burstLimit - EPS;
-	}
-	return { used, burst, burstActive };
+	return { used: Math.min(limitPerMin, used), burst, burstActive, usedBurst };
 }
 
 /**
- * Replace the reservation with actual usage. Reverses the original reservation
- * first, then charges actuals minute-first and burst-second (accounting for
- * both over- and under-estimates and cross-window retries).
+ * Release the in-flight reservation and charge actual usage to the base bucket
+ * first and the burst reserve second.
  */
 function settle(
 	res: Reservation,
 	actualIn: number | null,
 	actualOut: number | null,
-	billedWindow = res.window,
-): void {
-	if (res.settled) return;
+): { fromBurst: boolean } {
+	if (res.settled) return { fromBurst: res.fromBurst };
 	res.settled = true;
 	const st = roll(res.family);
 	const lim = LIMITS[res.family];
 	st.pending = Math.max(0, st.pending - 1);
+	st.inReserved = Math.max(0, st.inReserved - res.inReserved);
+	st.outReserved = Math.max(0, st.outReserved - res.outReserved);
 
-	// Step 1: reverse original reservation (keep burst unclamped until Step 2 so
-	// linear refill accrued while this request was in flight is not clipped).
-	if (st.window === res.window) {
-		st.inUsed = Math.max(0, st.inUsed - res.minuteIn);
-		st.outUsed = Math.max(0, st.outUsed - res.minuteOut);
-	}
-	const restoredBurstIn = res.burstIn > 0 ? st.burstIn + res.burstIn : st.burstIn;
-	const restoredBurstInActive =
-		res.burstIn > 0 ? restoredBurstIn > EPS && restoredBurstIn < lim.burstIn - EPS : st.burstInActive;
-	const restoredBurstOut = res.burstOut > 0 ? st.burstOut + res.burstOut : st.burstOut;
-	const restoredBurstOutActive =
-		res.burstOut > 0 ? restoredBurstOut > EPS && restoredBurstOut < lim.burstOut - EPS : st.burstOutActive;
-
-	// Step 2: apply actual usage in the window where upstream billed it.
-	const actualInTok = Math.max(0, actualIn ?? res.inTok);
+	const actualInTok = Math.max(0, actualIn ?? res.inReserved);
 	const actualOutTok = Math.max(0, actualOut ?? res.outReserved);
-	const sameBilledWindow = st.window === billedWindow;
 
-	const inRes = chargeAxis(
-		actualInTok,
-		lim.inPerMin,
-		lim.burstIn,
-		res.minuteIn,
-		sameBilledWindow,
-		st.inUsed,
-		restoredBurstIn,
-		restoredBurstInActive,
-	);
+	const inRes = chargeAxis(actualInTok, lim.inPerMin, lim.burstIn, st.inUsed, st.burstIn, st.burstInActive);
 	st.inUsed = inRes.used;
 	st.burstIn = Math.min(lim.burstIn, Math.max(0, inRes.burst));
 	st.burstInActive = st.burstIn > EPS && st.burstIn < lim.burstIn - EPS ? inRes.burstActive : false;
 
-	const outRes = chargeAxis(
-		actualOutTok,
-		lim.outPerMin,
-		lim.burstOut,
-		res.minuteOut,
-		sameBilledWindow,
-		st.outUsed,
-		restoredBurstOut,
-		restoredBurstOutActive,
-	);
+	const outRes = chargeAxis(actualOutTok, lim.outPerMin, lim.burstOut, st.outUsed, st.burstOut, st.burstOutActive);
 	st.outUsed = outRes.used;
 	st.burstOut = Math.min(lim.burstOut, Math.max(0, outRes.burst));
 	st.burstOutActive = st.burstOut > EPS && st.burstOut < lim.burstOut - EPS ? outRes.burstActive : false;
 
+	res.fromBurst = inRes.usedBurst || outRes.usedBurst;
 	notifyWaiters(res.family);
+	return { fromBurst: res.fromBurst };
 }
 
 // ---------------------------------------------------------------- header resync
@@ -485,7 +462,6 @@ function parseServerHeaders(h: Headers, now = Date.now()): ServerSnapshot | null
 		return null;
 	}
 	return {
-		window: currentWindow(now),
 		atMs: now,
 		inRemaining,
 		outRemaining,
@@ -517,11 +493,16 @@ function syncBurstActive(stateName: string | undefined, value: number, limit: nu
  * Reconcile local counters with the server's authoritative x-morph-ultra-*
  * headers. Must be called AFTER settle() so st.pending reflects only OTHER
  * in-flight requests; when st.pending === 0, server arithmetic wins.
+ *
+ * Morph publishes x-morph-ultra-uncached-input-remaining AFTER deducting input
+ * prefill, but publishes x-morph-ultra-output-remaining BEFORE deducting this
+ * response's completion_tokens (on both streaming and non-streaming responses),
+ * so postHeaderOut is charged after projecting the header snapshot to now.
  */
 function applyServerSync(
 	fam: Family,
 	snap: ServerSnapshot | null,
-	streamUnusedOut = 0,
+	postHeaderOut = 0,
 ): void {
 	if (!snap) return;
 	const now = Date.now();
@@ -529,34 +510,41 @@ function applyServerSync(
 	if (st.pending !== 0) return;
 
 	const lim = LIMITS[fam];
-	const serverBurstOutUsed =
-		snap.burstOutRemaining !== undefined ? Math.max(0, lim.burstOut - snap.burstOutRemaining) : 0;
-	const burstRefund = Math.min(streamUnusedOut, serverBurstOutUsed);
-	const minRefund = Math.max(0, streamUnusedOut - burstRefund);
-
-	if (snap.window === st.window) {
-		if (snap.inRemaining !== undefined) st.inUsed = Math.max(0, lim.inPerMin - snap.inRemaining);
-		if (snap.outRemaining !== undefined) st.outUsed = Math.max(0, lim.outPerMin - snap.outRemaining - minRefund);
-	}
-
 	const elapsed = Math.max(0, now - snap.atMs);
+
+	if (snap.inRemaining !== undefined) {
+		const refilledIn = (lim.inPerMin / WINDOW_MS) * elapsed;
+		const remInNow = Math.min(lim.inPerMin, Math.max(0, snap.inRemaining + refilledIn));
+		st.inUsed = Math.max(0, lim.inPerMin - remInNow);
+	}
 	if (snap.burstInRemaining !== undefined) {
 		const refilled = (lim.burstIn / lim.refillMs) * elapsed;
 		st.burstIn = Math.min(lim.burstIn, Math.max(0, snap.burstInRemaining + refilled));
-		st.burstLastMs = now;
-	}
-	if (snap.burstOutRemaining !== undefined) {
-		const refilled = (lim.burstOut / lim.refillMs) * elapsed;
-		st.burstOut = Math.min(lim.burstOut, Math.max(0, snap.burstOutRemaining + burstRefund + refilled));
-		st.burstLastMs = now;
 	}
 	if (snap.burstInState !== undefined || snap.burstInRemaining !== undefined) {
 		st.burstInActive = syncBurstActive(snap.burstInState, st.burstIn, lim.burstIn, st.burstInActive);
 	}
+
+	if (snap.outRemaining !== undefined) {
+		const refilledOut = (lim.outPerMin / WINDOW_MS) * elapsed;
+		const remOutNow = Math.min(lim.outPerMin, Math.max(0, snap.outRemaining + refilledOut));
+		st.outUsed = Math.max(0, lim.outPerMin - remOutNow);
+	}
+	if (snap.burstOutRemaining !== undefined) {
+		const refilled = (lim.burstOut / lim.refillMs) * elapsed;
+		st.burstOut = Math.min(lim.burstOut, Math.max(0, snap.burstOutRemaining + refilled));
+	}
 	if (snap.burstOutState !== undefined || snap.burstOutRemaining !== undefined) {
 		st.burstOutActive = syncBurstActive(snap.burstOutState, st.burstOut, lim.burstOut, st.burstOutActive);
 	}
+	if (postHeaderOut > 0 && (snap.outRemaining !== undefined || snap.burstOutRemaining !== undefined)) {
+		const outRes = chargeAxis(postHeaderOut, lim.outPerMin, lim.burstOut, st.outUsed, st.burstOut, st.burstOutActive);
+		st.outUsed = outRes.used;
+		st.burstOut = Math.min(lim.burstOut, Math.max(0, outRes.burst));
+		st.burstOutActive = st.burstOut > EPS && st.burstOut < lim.burstOut - EPS ? outRes.burstActive : false;
+	}
 
+	st.lastMs = now;
 	notifyWaiters(fam);
 }
 
@@ -658,7 +646,6 @@ interface Attempt {
 	upMsg?: string;
 	codes?: string[];
 	serverSnap: ServerSnapshot | null;
-	billedWindow: number;
 }
 
 function isOverload429(code: string | undefined, errMsg: string, snap: ServerSnapshot | null): boolean {
@@ -684,7 +671,6 @@ async function callUpstream(fam: Family, url: string, init: RequestInit, signal?
 	let attemptsMade = 0;
 	let last: Response | null = null;
 	let lastSnap: ServerSnapshot | null = null;
-	let billedWindow = currentWindow();
 	const startedAt = Date.now();
 
 	for (let attempt = 1; attempt <= Math.max(MAX_RETRIES, OVERLOAD_RETRIES); attempt++) {
@@ -693,7 +679,6 @@ async function callUpstream(fam: Family, url: string, init: RequestInit, signal?
 		const respNow = Date.now();
 		attemptsMade = attempt;
 		upstreamMs += respNow - t0;
-		billedWindow = currentWindow(respNow);
 		const snap = parseServerHeaders(response.headers, respNow);
 		if (snap) {
 			lastSnap = snap;
@@ -709,7 +694,6 @@ async function callUpstream(fam: Family, url: string, init: RequestInit, signal?
 				upMsg: holdMsg,
 				codes: codes.length ? codes : undefined,
 				serverSnap: lastSnap,
-				billedWindow,
 			};
 		}
 		last = response;
@@ -732,7 +716,7 @@ async function callUpstream(fam: Family, url: string, init: RequestInit, signal?
 		codes.push(code ?? `http429:${msgText.slice(0, 40)}`);
 
 		const overload = isOverload429(code, errMsg, snap);
-		const retryAfter = parseRetryAfter(response.headers) ?? Math.max(1000, msToNextWindow(respNow));
+		const retryAfter = parseRetryAfter(response.headers) ?? Math.max(1000, Math.ceil(WINDOW_MS * RESERVE_FRAC));
 		let hold = Math.min(Math.max(retryAfter, 250), MAX_HOLD_MS);
 		if (!overload) {
 			const nowAfter = Date.now();
@@ -758,7 +742,6 @@ async function callUpstream(fam: Family, url: string, init: RequestInit, signal?
 		upMsg: holdMsg,
 		codes: codes.length ? codes : undefined,
 		serverSnap: lastSnap,
-		billedWindow,
 	};
 }
 
@@ -909,16 +892,21 @@ function ensureCap(path: string, body: any): { injected: boolean; cap: number } 
 
 function statusPayload() {
 	const now = Date.now();
-	const out: Record<string, unknown> = { now: new Date(now).toISOString(), upstream: UPSTREAM, defaultMaxTokens: DEFAULT_MAX_TOKENS };
+	const out: Record<string, unknown> = {
+		now: new Date(now).toISOString(),
+		upstream: UPSTREAM,
+		defaultMaxTokens: DEFAULT_MAX_TOKENS,
+		reserveFrac: RESERVE_FRAC,
+	};
 	for (const fam of ["kimi", "dsv4"] as Family[]) {
 		const st = roll(fam, now);
 		const lim = LIMITS[fam];
 		out[fam] = {
-			window: st.window,
-			windowResetsInMs: msToNextWindow(now),
 			inputUsed: Math.round(st.inUsed),
+			inputReserved: Math.round(st.inReserved),
 			inputLimit: lim.inPerMin,
 			outputUsed: Math.round(st.outUsed),
+			outputReserved: Math.round(st.outReserved),
 			outputLimit: lim.outPerMin,
 			burstInput: Math.round(st.burstIn),
 			burstOutput: Math.round(st.burstOut),
@@ -1008,7 +996,7 @@ const server = Bun.serve({
 		let res: Reservation;
 		try {
 			res = await acquire(fam, inEst, maxTok, req.signal);
-		} catch {
+		} catch (err) {
 			const elapsed = Date.now() - t0;
 			if (req.signal.aborted) {
 				log({
@@ -1027,6 +1015,10 @@ const server = Bun.serve({
 				});
 				return new Response(null, { status: 499 });
 			}
+			const retryAfterMs =
+				typeof (err as any)?.retryAfterMs === "number" && Number.isFinite((err as any).retryAfterMs)
+					? (err as any).retryAfterMs
+					: Math.max(1000, Math.ceil(WINDOW_MS * RESERVE_FRAC));
 			log({
 				t: new Date().toISOString(),
 				model,
@@ -1043,7 +1035,7 @@ const server = Bun.serve({
 			});
 			return Response.json(
 				{ error: { type: "rate_limit_error", message: "morph-governor: local budget wait exceeded" } },
-				{ status: 429, headers: { "retry-after": String(Math.max(1, Math.ceil(msToNextWindow() / 1000))) } },
+				{ status: 429, headers: { "retry-after": String(Math.max(1, Math.ceil(retryAfterMs / 1000))) } },
 			);
 		}
 
@@ -1052,10 +1044,13 @@ const server = Bun.serve({
 		const finishRow = (status: number, attempt: Attempt, isStream: boolean, note?: string) => {
 			const is2xx = status >= 200 && status < 300;
 			const defaultTok = is2xx ? null : 0;
-			settle(res, usage.inTok ?? defaultTok, usage.outTok ?? defaultTok, attempt.billedWindow);
-			const streamUnusedOut =
-				isStream && is2xx && usage.outTok !== undefined ? Math.max(0, res.outReserved - usage.outTok) : 0;
-			applyServerSync(fam, attempt.serverSnap, streamUnusedOut);
+			const settled = settle(res, usage.inTok ?? defaultTok, usage.outTok ?? defaultTok);
+			const postHeaderOut = is2xx ? (usage.outTok ?? res.outReserved) : 0;
+			applyServerSync(fam, attempt.serverSnap, postHeaderOut);
+			const snap = attempt.serverSnap;
+			const serverUsedBurst =
+				(snap?.inRemaining === 0 && snap.burstInState === "active") ||
+				(snap?.outRemaining === 0 && snap.burstOutState === "active");
 			const seen = state[fam].serverSeen;
 			log({
 				t: new Date().toISOString(),
@@ -1069,7 +1064,7 @@ const server = Bun.serve({
 				inActual: usage.inTok,
 				outRes: maxTok,
 				outActual: usage.outTok,
-				fromBurst: res.fromBurst,
+				fromBurst: settled.fromBurst || serverUsedBurst,
 				stream: isStream,
 				ms: Date.now() - t0,
 				serverInRemaining: seen?.inRemaining,
@@ -1138,7 +1133,7 @@ const server = Bun.serve({
 		try {
 			text = await attempt.response.text();
 		} catch (err) {
-			settle(res, 0, 0, attempt.billedWindow);
+			settle(res, 0, 0);
 			applyServerSync(fam, attempt.serverSnap);
 			const aborted = req.signal.aborted;
 			log({
