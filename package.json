@@ -1,6 +1,7 @@
 {
   "name": "morph-governor",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": { "start": "bun run governor.ts", "test": "bun test" }
 }
